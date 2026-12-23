@@ -1,7 +1,8 @@
+use crate::fd_passing::receive_fd;
 use crate::{Drive, Error, OpenMode, RawVolume, Result, Volume};
 use plist::Value;
 use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 
@@ -147,39 +148,6 @@ fn authopen(device: &str) -> Result<OwnedFd> {
         let busy = detail.contains("busy");
         Error::new(if busy { "busy" } else { "denied" }, detail.trim().to_owned())
     })
-}
-
-/// None if the other side closed without sending a descriptor.
-fn receive_fd(socket: &UnixStream) -> Result<Option<OwnedFd>> {
-    let mut byte = [0u8; 16];
-    let mut iov = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: byte.len() };
-    let mut control = [0u64; 8]; // u64 for alignment
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = std::mem::size_of_val(&control) as _;
-    loop {
-        let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, 0) };
-        if n >= 0 {
-            break;
-        }
-        let e = std::io::Error::last_os_error();
-        if e.kind() != std::io::ErrorKind::Interrupted {
-            return Err(e.into());
-        }
-    }
-    unsafe {
-        let hdr = libc::CMSG_FIRSTHDR(&msg);
-        if hdr.is_null()
-            || (*hdr).cmsg_level != libc::SOL_SOCKET
-            || (*hdr).cmsg_type != libc::SCM_RIGHTS
-        {
-            return Ok(None);
-        }
-        let fd = std::ptr::read_unaligned(libc::CMSG_DATA(hdr) as *const libc::c_int);
-        Ok(Some(OwnedFd::from_raw_fd(fd)))
-    }
 }
 
 /// True when the drive can be unplugged right away.

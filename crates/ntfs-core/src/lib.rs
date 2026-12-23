@@ -10,6 +10,8 @@ mod volume;
 
 #[cfg(unix)]
 mod raw;
+#[cfg(any(target_os = "macos", all(unix, test)))]
+mod fd_passing;
 mod native;
 
 #[cfg(target_os = "macos")]
