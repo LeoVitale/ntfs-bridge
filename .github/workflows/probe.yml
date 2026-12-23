@@ -16,3 +16,4 @@ jobs:
           cp crates/ntfs-core/examples/support/probe.sh crates/ntfs-core/examples/support/finder_check.sh
           NFS_TRACE=1 target/debug/examples/disk_check finder "$id" finder
 # 2
+# 3
