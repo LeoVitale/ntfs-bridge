@@ -27,9 +27,11 @@ pub struct MountedVolume {
 
 /// Falls back to the volume itself, usable only inside the app, if macOS
 /// refuses the mount. `ejected` runs after an eject from Finder, once the
-/// volume is closed. The disk also leaves Finder when the drive is unplugged.
+/// volume is closed. The disk also leaves Finder when the drive is unplugged,
+/// which `connected` tells even if nobody is using it.
 pub fn show_in_finder(
     mut vol: RawVolume,
+    connected: impl Fn() -> bool + Send + 'static,
     ejected: impl FnOnce() + Send + 'static,
 ) -> Result<Box<dyn Volume>> {
     let info = vol.info()?;
@@ -52,7 +54,7 @@ pub fn show_in_finder(
     let watched = mount.clone();
     std::thread::Builder::new()
         .name("mount-watch".into())
-        .spawn(move || watched.watch(ejected))?;
+        .spawn(move || watched.watch(connected, ejected))?;
     let owner = mount.clone();
     let files = NativeVolume::new(path, move || {
         let location = Some(owner.path.to_string_lossy().into_owned());
@@ -66,10 +68,10 @@ impl Mount {
         self.attached.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn watch(&self, ejected: impl FnOnce()) {
-        loop {
+    fn watch(&self, connected: impl Fn() -> bool, ejected: impl FnOnce()) {
+        for tick in 1u64.. {
             std::thread::sleep(Duration::from_millis(500));
-            if !self.server.is_connected() {
+            if !self.server.is_connected() || (tick % 10 == 0 && !connected()) {
                 // The cable was pulled: nothing left to wait for.
                 let _ = self.detach(true);
                 return;

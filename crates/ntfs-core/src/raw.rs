@@ -154,7 +154,7 @@ impl RawVolume {
         Ok(Self { vol, reason })
     }
 
-    /// False once the drive was unplugged.
+    /// False once a read or write found the drive gone.
     pub fn is_connected(&mut self) -> bool {
         unsafe { nb_alive(self.ptr()) != 0 }
     }

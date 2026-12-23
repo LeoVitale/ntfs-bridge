@@ -61,19 +61,28 @@ struct bdev {
 	char *bounce;
 	char *lines;
 	s64 *tags; /* line number on the device plus one, 0 if unused */
+	int lost;  /* the device answered that it is no longer there */
 };
 
 #define BDEV(dev) ((struct bdev *)(dev)->d_private)
 
-static s64 full_pread(int fd, char *buf, s64 count, s64 off)
+static void note_error(struct bdev *b)
+{
+	if (errno == ENXIO || errno == ENODEV)
+		b->lost = 1;
+}
+
+static s64 full_pread(struct bdev *b, char *buf, s64 count, s64 off)
 {
 	s64 done = 0;
 
 	while (done < count) {
-		ssize_t n = pread(fd, buf + done, count - done, off + done);
+		ssize_t n = pread(b->fd, buf + done, count - done,
+				  off + done);
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
+			note_error(b);
 			return -1;
 		}
 		if (!n)
@@ -83,15 +92,17 @@ static s64 full_pread(int fd, char *buf, s64 count, s64 off)
 	return done;
 }
 
-static int full_pwrite(int fd, const char *buf, s64 count, s64 off)
+static int full_pwrite(struct bdev *b, const char *buf, s64 count, s64 off)
 {
 	s64 done = 0;
 
 	while (done < count) {
-		ssize_t n = pwrite(fd, buf + done, count - done, off + done);
+		ssize_t n = pwrite(b->fd, buf + done, count - done,
+				   off + done);
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
+			note_error(b);
 			return -1;
 		}
 		if (!n) {
@@ -116,7 +127,7 @@ static int cached_pread(struct bdev *b, char *buf, s64 count, s64 off)
 		if (*tag != line + 1) {
 			*tag = 0;
 			/* fails at the very end of odd sized devices */
-			if (full_pread(b->fd, data, LINE_SIZE,
+			if (full_pread(b, data, LINE_SIZE,
 				       line * LINE_SIZE) != LINE_SIZE)
 				return -1;
 			*tag = line + 1;
@@ -175,7 +186,7 @@ static s64 bdev_pread(struct ntfs_device *dev, void *buf, s64 count, s64 off)
 		if (want > IO_CHUNK - skip)
 			want = IO_CHUNK - skip;
 		span = (skip + want + b->align - 1) / b->align * b->align;
-		got = full_pread(b->fd, b->bounce, span, at - skip);
+		got = full_pread(b, b->bounce, span, at - skip);
 		if (got < 0)
 			return done ? done : -1;
 		got -= skip;
@@ -195,7 +206,7 @@ static int read_sector(struct bdev *b, char *buf, s64 off)
 {
 	if (!cached_pread(b, buf, b->align, off))
 		return 0;
-	return full_pread(b->fd, buf, b->align, off) == b->align ? 0 : -1;
+	return full_pread(b, buf, b->align, off) == b->align ? 0 : -1;
 }
 
 static s64 bdev_pwrite(struct ntfs_device *dev, const void *buf, s64 count,
@@ -230,7 +241,7 @@ static s64 bdev_pwrite(struct ntfs_device *dev, const void *buf, s64 count,
 		    read_sector(b, b->bounce + tail, at - skip + tail))
 			goto short_read;
 		memcpy(b->bounce + skip, (const char *)buf + done, want);
-		if (full_pwrite(b->fd, b->bounce, span, at - skip)) {
+		if (full_pwrite(b, b->bounce, span, at - skip)) {
 			int err = errno;
 
 			cache_update(b, NULL, span, at - skip);
@@ -276,7 +287,9 @@ static int bdev_sync(struct ntfs_device *dev)
 #else
 	ret = fsync(fd);
 #endif
-	if (!ret)
+	if (ret)
+		note_error(BDEV(dev));
+	else
 		NDevClearDirty(dev);
 	return ret;
 }
@@ -483,16 +496,7 @@ int nb_close(nb_vol *v)
 
 int nb_alive(nb_vol *v)
 {
-#ifdef __APPLE__
-	uint32_t bs;
-
-	/* The name in /dev stays as long as we hold the device open. */
-	return !ioctl(BDEV(v->vol->dev)->fd, DKIOCGETBLOCKSIZE, &bs) ||
-	       errno == ENOTTY;
-#else
-	(void)v;
-	return 1;
-#endif
+	return !BDEV(v->vol->dev)->lost;
 }
 
 int nb_volume_info(nb_vol *v, nb_info *info)

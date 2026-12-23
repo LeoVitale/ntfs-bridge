@@ -305,7 +305,7 @@ impl Server {
         self.shared.sealed.store(true, SeqCst);
     }
 
-    /// False once the drive was unplugged.
+    /// False once a read or write found the drive gone.
     pub fn is_connected(&self) -> bool {
         lock(&self.shared.state).vol.as_mut().is_some_and(|v| v.is_connected())
     }

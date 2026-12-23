@@ -110,8 +110,13 @@ pub fn open_drive(id: &str, mode: OpenMode) -> Result<Box<dyn Volume>> {
     let opened = open_device(&device).and_then(|fd| RawVolume::open(fd, mode));
     let owned = id.to_owned();
     // Ejected in Finder means "I am about to unplug it": power it down too.
+    let connected = {
+        let id = id.to_owned();
+        // An unanswered question is no reason to take the drive away.
+        move || diskutil_plist(&["list", "-plist"]).map_or(true, |l| candidates(&l).contains(&id))
+    };
     let ejected = move || drop(eject(&owned));
-    match opened.and_then(|v| show_in_finder(v, ejected)) {
+    match opened.and_then(|v| show_in_finder(v, connected, ejected)) {
         Ok(v) => Ok(v),
         Err(e) => {
             if mounted {
