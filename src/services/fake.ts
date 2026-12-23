@@ -58,7 +58,7 @@ export class FakeGateway implements Gateway {
     this.files.delete(from);
     this.add(to, e.kind, e.size);
   }
-  private async transfer(onProgress: OnProgress) {
+  protected async transfer(onProgress: OnProgress) {
     onProgress({ filesDone: 0, filesTotal: 2, bytesDone: 50, bytesTotal: 100, current: "a/b.txt" });
     if (this.hold)
       await new Promise<void>((resolve, reject) => {

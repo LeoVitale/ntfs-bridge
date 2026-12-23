@@ -76,6 +76,18 @@ export function FileTable({ entries, disabled, onRename, onDelete }: Props) {
     select(next.selected);
   };
 
+  // Fingers cannot double-click: a tap opens a folder or selects a file, and
+  // tapping icons builds a larger selection.
+  const tap = (e: Entry, ev: React.MouseEvent) => {
+    if (disabled) return;
+    const native = ev.nativeEvent as PointerEvent;
+    const touch = native.pointerType ? native.pointerType === "touch" : !!window.matchMedia?.("(pointer: coarse)").matches;
+    if (!touch) return pick(e.name, { toggle: ev.ctrlKey || ev.metaKey, range: ev.shiftKey });
+    const onIcon = (ev.target as Element).closest(".icon") !== null;
+    if (e.kind === "dir" && !onIcon) open(e);
+    else pick(e.name, { toggle: onIcon, range: false });
+  };
+
   const open = (e: Entry) => {
     if (disabled) return;
     if (e.kind === "dir") void openFolder(joinPath(path, e.name));
@@ -155,7 +167,7 @@ export function FileTable({ entries, disabled, onRename, onDelete }: Props) {
                   data-hidden={e.hidden || undefined}
                   data-cursor={i === cursor || undefined}
                   style={{ transform: `translateY(${i * ROW}px)` }}
-                  onClick={(ev) => !disabled && pick(e.name, { toggle: ev.ctrlKey || ev.metaKey, range: ev.shiftKey })}
+                  onClick={(ev) => tap(e, ev)}
                   onDoubleClick={() => open(e)}
                 >
                   <span className="col-name" title={e.name}>
