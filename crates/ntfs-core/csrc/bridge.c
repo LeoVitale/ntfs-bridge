@@ -2,6 +2,7 @@
 #include "config.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -485,6 +486,11 @@ int nb_alive(nb_vol *v)
 {
 #ifdef __APPLE__
 	uint32_t bs;
+	{ int fd = BDEV(v->vol->dev)->fd; uint64_t bc; struct stat st; char *b; posix_memalign((void**)&b, 4096, 4096);
+	errno=0; int r1=ioctl(fd, DKIOCGETBLOCKSIZE,&bs); int e1=errno; errno=0; int r2=ioctl(fd,DKIOCGETBLOCKCOUNT,&bc); int e2=errno;
+	errno=0; int r3=ioctl(fd,DKIOCISWRITABLE,&bs); int e3=errno; errno=0; int r4=fstat(fd,&st); int e4=errno; errno=0; int r5=pread(fd,b,4096,0); int e5=errno;
+	errno=0; int r6=ioctl(fd,DKIOCSYNCHRONIZECACHE); int e6=errno; free(b);
+	fprintf(stderr,"ALIVE bs %d/%d bc %d/%d wr %d/%d st %d/%d nlink %d pread %d/%d sync %d/%d\n",r1,e1,r2,e2,r3,e3,r4,e4,(int)st.st_nlink,r5,e5,r6,e6); }
 
 	/* The name in /dev stays as long as we hold the device open. */
 	return !ioctl(BDEV(v->vol->dev)->fd, DKIOCGETBLOCKSIZE, &bs) ||

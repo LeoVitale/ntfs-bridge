@@ -104,6 +104,7 @@ fn unplug(mut v: Box<dyn Volume>) {
     println!("{killed:?}");
     let start = std::time::Instant::now();
     println!("the copy ended with {:?}", copy.join().unwrap().unwrap_err());
+    for i in 0..3 { std::thread::sleep(std::time::Duration::from_secs(2)); println!("{i}"); let o = std::process::Command::new("sh").args(["-c", "ls /dev/*disk*; mount | grep nfs; ps ax | grep -i 'diskimage\\|umount'; diskutil list | tail -8"]).output().unwrap(); println!("{}", String::from_utf8_lossy(&o.stdout)); }
     while Path::new(&place).exists() {
         assert!(start.elapsed().as_secs() < 20, "still in Finder");
         std::thread::sleep(std::time::Duration::from_millis(200));

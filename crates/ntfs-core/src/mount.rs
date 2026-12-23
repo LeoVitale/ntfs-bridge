@@ -71,7 +71,7 @@ impl Mount {
             std::thread::sleep(Duration::from_millis(500));
             if !self.server.is_connected() {
                 // The cable was pulled: nothing left to wait for.
-                let _ = self.detach(true);
+                eprintln!("DETACH {:?}", self.detach(true));
                 return;
             }
             let mut attached = self.attached();
