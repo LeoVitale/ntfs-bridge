@@ -1,0 +1,16 @@
+name: Probe
+on: { push: { branches: [probe2], paths: [".github/workflows/probe.yml"] } }
+jobs:
+  probe:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p ntfs-core --example disk_check
+      - run: |
+          gunzip -c crates/ntfs-core/tests/fixtures/ntfs-64m.img.gz > disk.img
+          disk=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage disk.img | awk '{print $1}' | head -1)
+          id=${disk#/dev/}
+          sudo chown "$USER" "/dev/$id" "/dev/r$id"
+          target/release/examples/disk_check finder "$id" finder || true

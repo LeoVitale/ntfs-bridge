@@ -406,9 +406,23 @@ fn serve(shared: &Shared, mut stream: &TcpStream) -> std::io::Result<()> {
                 break;
             }
         }
+        let t0 = Instant::now();
         let Some(reply) = shared.call(&record) else {
             return Err(std::io::ErrorKind::InvalidData.into());
         };
+        let dt = t0.elapsed();
+        let pr = u32::from_be_bytes(record[20..24].try_into().unwrap()) as usize;
+        static STATS: Mutex<[(u32, u128); 32]> = Mutex::new([(0, 0); 32]);
+        {
+            let mut s = STATS.lock().unwrap();
+            s[pr].0 += 1;
+            s[pr].1 += dt.as_micros();
+            if pr == 4 && record.len() > 0 && std::path::Path::new("/tmp/dump").exists() {
+                let _ = std::fs::remove_file("/tmp/dump");
+                eprintln!("STATS {:?}", s.iter().enumerate().filter(|x| x.1.0 > 0).map(|(i, x)| (i, x.0, x.1)).collect::<Vec<_>>());
+                *s = [(0, 0); 32];
+            }
+        }
         let mut framed = Vec::with_capacity(reply.len() + 4);
         framed.extend_from_slice(&(reply.len() as u32 | 1 << 31).to_be_bytes());
         framed.extend_from_slice(&reply);
