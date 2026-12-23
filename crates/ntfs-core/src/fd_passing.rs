@@ -33,6 +33,8 @@ pub fn receive_fd(socket: &UnixStream) -> Result<Option<OwnedFd>> {
             return Ok(None);
         }
         let fd = std::ptr::read_unaligned(libc::CMSG_DATA(hdr) as *const libc::c_int);
+        // Programs we start must not keep the drive in use.
+        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
         Ok(Some(OwnedFd::from_raw_fd(fd)))
     }
 }
@@ -71,6 +73,7 @@ mod tests {
         send_fd(&theirs, file.as_raw_fd());
         drop(file);
         let mut got = std::fs::File::from(receive_fd(&ours).unwrap().expect("a descriptor"));
+        assert_eq!(unsafe { libc::fcntl(got.as_raw_fd(), libc::F_GETFD) }, libc::FD_CLOEXEC);
         let mut text = String::new();
         got.read_to_string(&mut text).unwrap();
         assert_eq!(text, "disco");
