@@ -19,6 +19,7 @@ fn open(root: &std::path::Path) -> Box<dyn Volume> {
             free: 1 << 29,
             read_only: false,
             read_only_reason: None,
+            location: None,
         })
     }))
 }

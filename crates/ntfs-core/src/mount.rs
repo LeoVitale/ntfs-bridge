@@ -1,0 +1,231 @@
+//! Puts an open volume in Finder: our own file server on this Mac, mounted
+//! with the system's NFS client in the person's home folder. Needs neither
+//! administrator rights nor anything installed.
+
+use crate::{Entry, Error, NativeVolume, RawVolume, Result, Server, Volume, VolumeInfo};
+use std::ffi::CStr;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+struct Mount {
+    path: PathBuf,
+    server: Server,
+    /// False once unmounted. Held during an unmount, so that the watcher does
+    /// not take ours for someone clicking eject in Finder.
+    attached: Mutex<bool>,
+}
+
+/// The app reads and writes through the mounted folder like everyone else, so
+/// that Finder and the app never see different contents.
+pub struct MountedVolume {
+    mount: Arc<Mount>,
+    files: NativeVolume,
+}
+
+/// Falls back to the volume itself, usable only inside the app, if macOS
+/// refuses the mount. `ejected` runs after an eject from Finder, once the
+/// volume is closed.
+pub fn show_in_finder(
+    mut vol: RawVolume,
+    ejected: impl FnOnce() + Send + 'static,
+) -> Result<Box<dyn Volume>> {
+    let info = vol.info()?;
+    let path = match mount_point(&info.label) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("no folder to mount on: {e}");
+            return Ok(Box::new(vol));
+        }
+    };
+    let server = Server::start(vol)?;
+    let result = mount(server.port(), &path, info.read_only);
+    server.seal();
+    if let Err(e) = result {
+        eprintln!("mount failed: {e}");
+        let _ = std::fs::remove_dir(&path);
+        return Ok(Box::new(server.into_volume()?));
+    }
+    let mount = Arc::new(Mount { path: path.clone(), server, attached: Mutex::new(true) });
+    let watched = mount.clone();
+    std::thread::Builder::new()
+        .name("mount-watch".into())
+        .spawn(move || watched.wait_for_eject(ejected))?;
+    let owner = mount.clone();
+    let files = NativeVolume::new(path, move || {
+        let location = Some(owner.path.to_string_lossy().into_owned());
+        Ok(VolumeInfo { location, ..owner.server.info()? })
+    });
+    Ok(Box::new(MountedVolume { mount, files }))
+}
+
+impl Mount {
+    fn attached(&self) -> MutexGuard<'_, bool> {
+        self.attached.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn wait_for_eject(&self, ejected: impl FnOnce()) {
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let mut attached = self.attached();
+            if !*attached {
+                return;
+            }
+            if !is_mounted(&self.path) {
+                *attached = false;
+                let _ = self.server.stop();
+                let _ = std::fs::remove_dir(&self.path);
+                ejected();
+                return;
+            }
+        }
+    }
+
+    /// Fails with `busy` while any program has a file open there, unless
+    /// forced.
+    fn detach(&self, force: bool) -> Result<()> {
+        let mut attached = self.attached();
+        if !*attached {
+            return Ok(());
+        }
+        if let Err(e) = unmount(&self.path, force) {
+            if is_mounted(&self.path) && !force {
+                return Err(e);
+            }
+        }
+        *attached = false;
+        let _ = std::fs::remove_dir(&self.path);
+        self.server.stop()
+    }
+}
+
+impl MountedVolume {
+    /// Without this, writes after an eject would land in the empty folder
+    /// left behind on the Mac's own disk.
+    fn files(&mut self) -> Result<&mut NativeVolume> {
+        if !*self.mount.attached() || !is_mounted(&self.mount.path) {
+            return Err(Error::new("disconnected", "no longer mounted"));
+        }
+        Ok(&mut self.files)
+    }
+}
+
+impl Volume for MountedVolume {
+    fn info(&mut self) -> Result<VolumeInfo> {
+        self.files()?.info()
+    }
+    fn stat(&mut self, path: &str) -> Result<Entry> {
+        self.files()?.stat(path)
+    }
+    fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
+        self.files()?.list(path)
+    }
+    fn read(&mut self, path: &str, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        self.files()?.read(path, sink)
+    }
+    fn mkdir(&mut self, path: &str) -> Result<()> {
+        self.files()?.mkdir(path)
+    }
+    fn write_new(&mut self, path: &str, size: u64, modified_ms: i64, source: &mut dyn Read)
+        -> Result<()> {
+        self.files()?.write_new(path, size, modified_ms, source)
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        self.files()?.rename(from, to)
+    }
+    fn remove(&mut self, path: &str) -> Result<()> {
+        self.files()?.remove(path)
+    }
+
+    fn detach(&mut self) -> Result<()> {
+        self.mount.detach(false)
+    }
+
+    fn close(self: Box<Self>) -> Result<()> {
+        self.mount.detach(false).or_else(|_| self.mount.detach(true))
+    }
+}
+
+impl Drop for MountedVolume {
+    fn drop(&mut self) {
+        let _ = self.mount.detach(true);
+    }
+}
+
+fn mount(port: u16, path: &Path, read_only: bool) -> Result<()> {
+    // hard: a slow drive must not turn into a failed write. deadtimeout: if
+    // the app dies, the disk goes away by itself instead of hanging Finder.
+    let options = format!(
+        "vers=3,tcp,port={port},mountport={port},hard,intr,deadtimeout=30,locallocks,nosuid,\
+         rsize={io},wsize={io},readahead=8,{mode}",
+        io = crate::nfs::MAX_IO,
+        mode = if read_only { "ro" } else { "rw" },
+    );
+    run(Command::new("/sbin/mount_nfs").args(["-o", &options, "127.0.0.1:/"]).arg(path))
+}
+
+fn unmount(path: &Path, force: bool) -> Result<()> {
+    if force {
+        return run(Command::new("/sbin/umount").arg("-f").arg(path));
+    }
+    // diskutil asks Finder and Spotlight to let go first.
+    run(Command::new("/sbin/umount").arg(path))
+        .or_else(|_| run(Command::new("/usr/sbin/diskutil").arg("unmount").arg(path)))
+        .map_err(|e| Error::new("busy", e.detail))
+}
+
+fn run(command: &mut Command) -> Result<()> {
+    let out = command.output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let text = [out.stdout, out.stderr].concat();
+    Err(Error::new("io", String::from_utf8_lossy(&text).trim().to_owned()))
+}
+
+/// `~/NTFS Bridge/<name of the drive>`. The last part is the name Finder shows.
+fn mount_point(label: &str) -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").ok_or_else(|| Error::new("io", "HOME is not set"))?;
+    let base = Path::new(&home).join("NTFS Bridge");
+    std::fs::create_dir_all(&base)?;
+    let base = base.canonicalize()?;
+    let name = match label.replace('/', ":").trim_matches(['.', ' ']) {
+        "" => "NTFS".to_owned(),
+        n => n.to_owned(),
+    };
+    for n in 1..100 {
+        let path = base.join(if n == 1 { name.clone() } else { format!("{name} {n}") });
+        if is_mounted(&path) {
+            continue;
+        }
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            // left over from last time, unless someone put files in it
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::fs::read_dir(&path).is_ok_and(|mut d| d.next().is_none()) {
+                    return Ok(path);
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Error::new("exists", base.display().to_string()))
+}
+
+/// Asks the kernel's table, which never waits for a file server.
+fn is_mounted(path: &Path) -> bool {
+    let mut table: Vec<libc::statfs> = Vec::with_capacity(256);
+    let size = (table.capacity() * size_of::<libc::statfs>()) as i32;
+    let n = unsafe { libc::getfsstat(table.as_mut_ptr(), size, libc::MNT_NOWAIT) };
+    if n < 0 {
+        // Better to report a later error than a false eject.
+        return true;
+    }
+    unsafe { table.set_len(n as usize) };
+    table.iter().any(|m| {
+        let on = unsafe { CStr::from_ptr(m.f_mntonname.as_ptr()) };
+        on.to_bytes() == path.as_os_str().as_encoded_bytes()
+    })
+}

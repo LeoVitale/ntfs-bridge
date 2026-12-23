@@ -57,4 +57,36 @@ int nb_write_new(nb_vol *v, const char *path, int64_t size_hint,
 int nb_rename(nb_vol *v, const char *from, const char *to);
 int nb_remove(nb_vol *v, const char *path); /* file or empty directory */
 
+/* The same volume by file reference: record number plus a sequence number that
+ * changes when the record is reused, which gives -ESTALE. */
+typedef struct {
+	int64_t size;
+	int64_t allocated;
+	int64_t created; /* 100 ns units since 1601 */
+	int64_t modified;
+	int64_t changed;
+	int64_t accessed;
+	uint64_t parent;
+	uint32_t attrs;
+	int32_t kind;
+} nb_node;
+
+typedef int (*nb_ref_cb)(void *ctx, const char *name, uint64_t ref);
+
+uint64_t nb_root(nb_vol *v);
+int nb_node_get(nb_vol *v, uint64_t ref, nb_node *out);
+int nb_child(nb_vol *v, uint64_t dir, const char *name, uint64_t *ref);
+int nb_children(nb_vol *v, uint64_t dir, nb_ref_cb cb, void *ctx);
+int64_t nb_pread(nb_vol *v, uint64_t ref, void *buf, size_t len, int64_t off);
+int nb_pwrite(nb_vol *v, uint64_t ref, const void *buf, size_t len,
+	      int64_t off);
+int nb_truncate(nb_vol *v, uint64_t ref, int64_t size);
+int nb_set_times(nb_vol *v, uint64_t ref, int64_t modified, int64_t accessed);
+int nb_create_at(nb_vol *v, uint64_t dir, const char *name, int is_dir,
+		 uint64_t *ref);
+int nb_remove_at(nb_vol *v, uint64_t dir, const char *name);
+/* Fails if the new name is taken. */
+int nb_move_at(nb_vol *v, uint64_t from_dir, const char *from, uint64_t to_dir,
+	       const char *to);
+
 #endif

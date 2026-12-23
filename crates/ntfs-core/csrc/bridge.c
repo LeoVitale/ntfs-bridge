@@ -444,6 +444,20 @@ int nb_commit(nb_vol *v)
 	return flush_metadata(v->vol);
 }
 
+/*
+ * The library keeps closed inodes for reuse, together with a mark that
+ * freezes their times once they were set by hand. Later writes would then not
+ * be dated, so the mark is taken off. The values set stay in the inode.
+ */
+static ntfs_inode *open_inode(ntfs_volume *vol, u64 ref)
+{
+	ntfs_inode *ni = ntfs_inode_open(vol, MREF(ref));
+
+	if (ni)
+		clear_nino_flag(ni, TimesSet);
+	return ni;
+}
+
 /* ------------------------------------------------------------------ */
 /* Paths                                                               */
 
@@ -470,7 +484,7 @@ static u64 lookup(ntfs_inode *dir, const ntfschar *name, int len)
  */
 static ntfs_inode *open_path(nb_vol *v, const char *path)
 {
-	ntfs_inode *ni = ntfs_inode_open(v->vol, FILE_root);
+	ntfs_inode *ni = open_inode(v->vol, FILE_root);
 	char *copy = strdup(path);
 	char *save = NULL;
 	char *part;
@@ -509,7 +523,7 @@ static ntfs_inode *open_path(nb_vol *v, const char *path)
 			break;
 		ni = NULL;
 		if (ntfs_inode_close(dir) ||
-		    !(ni = ntfs_inode_open(v->vol, MREF(ref)))) {
+		    !(ni = open_inode(v->vol, ref))) {
 			err = EIO;
 			break;
 		}
@@ -754,6 +768,40 @@ static int name_exists(nb_vol *v, const char *path)
 	return errno == ENOENT ? 0 : neg_errno();
 }
 
+/* Dot files are hidden on a Mac; make Explorer hide them as well. */
+static void set_hidden(ntfs_inode *ni, BOOL hidden)
+{
+	if (hidden)
+		ni->flags |= FILE_ATTR_HIDDEN;
+	else
+		ni->flags &= ~FILE_ATTR_HIDDEN;
+	NInoFileNameSetDirty(ni);
+	NInoSetDirty(ni);
+}
+
+static int create_in(ntfs_inode *dir, ntfschar *name, int len, mode_t type,
+		     ntfs_inode **out)
+{
+	/*
+	 * Look through the inode already open: the library caches closed inodes,
+	 * and a second copy of the directory would leave a stale one there.
+	 */
+	errno = 0;
+	if (lookup(dir, name, len) != (u64)-1)
+		return -EEXIST;
+	if (errno != ENOENT)
+		return neg_errno();
+	errno = 0;
+	*out = ntfs_create(dir, const_cpu_to_le32(0), name, len, type);
+	if (!*out)
+		return neg_errno();
+	if (type == S_IFREG)
+		(*out)->flags |= FILE_ATTR_ARCHIVE;
+	NInoFileNameSetDirty(*out);
+	NInoSetDirty(*out);
+	return 0;
+}
+
 static int create(nb_vol *v, const char *path, mode_t type, ntfs_inode **out,
 		  ntfs_inode **dir)
 {
@@ -763,31 +811,11 @@ static int create(nb_vol *v, const char *path, mode_t type, ntfs_inode **out,
 
 	if (ret)
 		return ret;
-	/*
-	 * Look through the inode already open: the library caches closed inodes,
-	 * and a second copy of the directory would leave a stale one there.
-	 */
-	errno = 0;
-	if (lookup(*dir, name, len) != (u64)-1)
-		ret = -EEXIST;
-	else if (errno != ENOENT)
-		ret = neg_errno();
-	if (!ret) {
-		errno = 0;
-		*out = ntfs_create(*dir, const_cpu_to_le32(0), name, len, type);
-		if (!*out)
-			ret = neg_errno();
-	}
+	ret = create_in(*dir, name, len, type, out);
 	ntfs_free(name);
-	if (ret) {
+	if (ret)
 		ntfs_inode_close(*dir);
-		return ret;
-	}
-	if (type == S_IFREG)
-		(*out)->flags |= FILE_ATTR_ARCHIVE;
-	NInoFileNameSetDirty(*out);
-	NInoSetDirty(*out);
-	return 0;
+	return ret;
 }
 
 static int close_created(ntfs_inode *ni, ntfs_inode *dir)
@@ -964,5 +992,403 @@ int nb_rename(nb_vol *v, const char *from, const char *to)
 	ret = nb_remove(v, from);
 	if (ret)
 		nb_remove(v, to);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
+/* Access by file reference, for the network file system Finder mounts. */
+
+static ntfs_inode *open_ref(nb_vol *v, uint64_t ref)
+{
+	ntfs_inode *ni;
+
+	if (MREF(ref) < FILE_first_user && MREF(ref) != FILE_root) {
+		errno = EPERM;
+		return NULL;
+	}
+	errno = 0;
+	ni = open_inode(v->vol, ref);
+	if (!ni) {
+		if (errno == ENOENT || errno == EINVAL || !errno)
+			errno = ESTALE;
+		return NULL;
+	}
+	/* The record may have been given to another file since. */
+	if (MSEQNO(ref) != le16_to_cpu(ni->mrec->sequence_number)) {
+		ntfs_inode_close(ni);
+		errno = ESTALE;
+		return NULL;
+	}
+	return ni;
+}
+
+static int open_dir_ref(nb_vol *v, uint64_t ref, ntfs_inode **out)
+{
+	ntfs_inode *ni = open_ref(v, ref);
+	int ret = 0;
+
+	*out = NULL;
+	if (!ni)
+		return neg_errno();
+	if (ni->flags & FILE_ATTR_REPARSE_POINT)
+		ret = NB_E_REPARSE;
+	else if (!(ni->mrec->flags & MFT_RECORD_IS_DIRECTORY))
+		ret = -ENOTDIR;
+	if (ret) {
+		ntfs_inode_close(ni);
+		return ret;
+	}
+	*out = ni;
+	return 0;
+}
+
+static int to_name(nb_vol *v, const char *mb, BOOL creating, ntfschar **name,
+		   int *len)
+{
+	*name = NULL;
+	*len = ntfs_mbstoucs(mb, name);
+	if (*len > 0 && *len <= NTFS_MAX_NAME_LEN &&
+	    !(creating && ntfs_forbidden_names(v->vol, *name, *len, TRUE)))
+		return 0;
+	ntfs_free(*name);
+	*name = NULL;
+	return NB_E_BADNAME;
+}
+
+uint64_t nb_root(nb_vol *v)
+{
+	ntfs_inode *ni = open_inode(v->vol, FILE_root);
+	uint64_t ref = MK_MREF(FILE_root, FILE_root);
+
+	if (ni) {
+		ref = MK_MREF(FILE_root, le16_to_cpu(ni->mrec->sequence_number));
+		ntfs_inode_close(ni);
+	}
+	return ref;
+}
+
+int nb_node_get(nb_vol *v, uint64_t ref, nb_node *out)
+{
+	ntfs_inode *ni = open_ref(v, ref);
+	ntfs_attr_search_ctx *ctx;
+	nb_stat st;
+	int ret = 0;
+
+	if (!ni)
+		return neg_errno();
+	memset(out, 0, sizeof(*out));
+	fill_stat(ni, &st);
+	out->size = st.size;
+	out->attrs = st.attrs;
+	out->kind = st.kind;
+	out->allocated = st.kind == NB_FILE ? ni->allocated_size : 0;
+	out->created = sle64_to_cpu(ni->creation_time);
+	out->modified = sle64_to_cpu(ni->last_data_change_time);
+	out->changed = sle64_to_cpu(ni->last_mft_change_time);
+	out->accessed = sle64_to_cpu(ni->last_access_time);
+	out->parent = ref;
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx) {
+		ret = neg_errno();
+	} else {
+		if (!ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0,
+				      CASE_SENSITIVE, 0, NULL, 0, ctx)) {
+			FILE_NAME_ATTR *fn = (FILE_NAME_ATTR *)
+				((u8 *)ctx->attr +
+				 le16_to_cpu(ctx->attr->value_offset));
+			out->parent = le64_to_cpu(fn->parent_directory);
+		}
+		ntfs_attr_put_search_ctx(ctx);
+	}
+	ntfs_inode_close(ni);
+	return ret;
+}
+
+int nb_child(nb_vol *v, uint64_t dir, const char *mb, uint64_t *ref)
+{
+	ntfs_inode *ni;
+	ntfschar *name;
+	int len;
+	int ret = to_name(v, mb, FALSE, &name, &len);
+
+	if (ret)
+		return -ENOENT;
+	ret = open_dir_ref(v, dir, &ni);
+	if (!ret) {
+		errno = 0;
+		*ref = lookup(ni, name, len);
+		if (*ref == (u64)-1)
+			ret = neg_errno();
+		else if (MREF(*ref) < FILE_first_user)
+			ret = -ENOENT; /* $MFT and friends stay out of sight */
+		ntfs_inode_close(ni);
+	}
+	ntfs_free(name);
+	return ret;
+}
+
+int nb_children(nb_vol *v, uint64_t dir, nb_ref_cb cb, void *ctx)
+{
+	struct names n = { 0 };
+	ntfs_inode *ni;
+	s64 pos = 0;
+	size_t i;
+	int ret = open_dir_ref(v, dir, &ni);
+
+	if (ret)
+		return ret;
+	errno = 0;
+	if (ntfs_readdir(ni, &pos, &n, collect))
+		ret = neg_errno();
+	ntfs_inode_close(ni);
+	for (i = 0; i < n.len; i++) {
+		if (!ret && cb(ctx, n.items[i].name, n.items[i].ref))
+			ret = -ECANCELED;
+		ntfs_free(n.items[i].name);
+	}
+	free(n.items);
+	return ret;
+}
+
+/* Opens the contents of a regular file. */
+static int open_data(nb_vol *v, uint64_t ref, ntfs_inode **ni, ntfs_attr **na)
+{
+	int ret = 0;
+
+	*na = NULL;
+	*ni = open_ref(v, ref);
+	if (!*ni)
+		return neg_errno();
+	if ((*ni)->flags & FILE_ATTR_REPARSE_POINT)
+		ret = NB_E_REPARSE;
+	else if ((*ni)->mrec->flags & MFT_RECORD_IS_DIRECTORY)
+		ret = -EISDIR;
+	else {
+		errno = 0;
+		*na = ntfs_attr_open(*ni, AT_DATA, AT_UNNAMED, 0);
+		if (!*na)
+			ret = neg_errno();
+		else if (NAttrEncrypted(*na)) {
+			ntfs_attr_close(*na);
+			ret = -EACCES;
+		}
+	}
+	if (ret)
+		ntfs_inode_close(*ni);
+	return ret;
+}
+
+static int close_changed(ntfs_inode *ni, ntfs_attr *na, int ret)
+{
+	errno = 0;
+	if ((na->data_flags & ATTR_COMPRESSION_MASK) && ntfs_attr_pclose(na) &&
+	    !ret)
+		ret = neg_errno();
+	ntfs_attr_close(na);
+	ni->flags |= FILE_ATTR_ARCHIVE;
+	ntfs_inode_update_times(ni, NTFS_UPDATE_MCTIME);
+	NInoFileNameSetDirty(ni);
+	errno = 0;
+	if (ntfs_inode_close(ni) && !ret)
+		ret = neg_errno();
+	return ret;
+}
+
+int64_t nb_pread(nb_vol *v, uint64_t ref, void *buf, size_t len, int64_t off)
+{
+	ntfs_inode *ni;
+	ntfs_attr *na;
+	size_t done = 0;
+	int ret = open_data(v, ref, &ni, &na);
+
+	if (ret)
+		return ret;
+	while (done < len && off + (s64)done < na->data_size) {
+		s64 n;
+
+		errno = 0;
+		n = ntfs_attr_pread(na, off + done, len - done,
+				    (char *)buf + done);
+		if (n < 0)
+			ret = neg_errno();
+		if (n <= 0)
+			break;
+		done += n;
+	}
+	ntfs_attr_close(na);
+	ntfs_inode_close(ni);
+	return ret ? ret : (int64_t)done;
+}
+
+int nb_pwrite(nb_vol *v, uint64_t ref, const void *buf, size_t len,
+	      int64_t off)
+{
+	ntfs_inode *ni;
+	ntfs_attr *na;
+	size_t done = 0;
+	int ret = open_data(v, ref, &ni, &na);
+
+	if (ret)
+		return ret;
+	while (done < len) {
+		s64 n;
+
+		errno = 0;
+		n = ntfs_attr_pwrite(na, off + done, len - done,
+				     (const char *)buf + done);
+		if (n <= 0) {
+			ret = neg_errno();
+			break;
+		}
+		done += n;
+	}
+	return close_changed(ni, na, ret);
+}
+
+int nb_truncate(nb_vol *v, uint64_t ref, int64_t size)
+{
+	ntfs_inode *ni;
+	ntfs_attr *na;
+	int ret = open_data(v, ref, &ni, &na);
+
+	if (ret)
+		return ret;
+	errno = 0;
+	if (na->data_size != size && ntfs_attr_truncate(na, size))
+		ret = neg_errno();
+	return close_changed(ni, na, ret);
+}
+
+/* Times are in NTFS units; zero leaves one as it is. */
+int nb_set_times(nb_vol *v, uint64_t ref, int64_t modified, int64_t accessed)
+{
+	ntfs_inode *ni = open_ref(v, ref);
+	u64 times[3];
+	int ret = 0;
+
+	if (!ni)
+		return neg_errno();
+	times[0] = sle64_to_cpu(ni->creation_time);
+	times[1] = modified ? modified
+			    : sle64_to_cpu(ni->last_data_change_time);
+	times[2] = accessed ? accessed : sle64_to_cpu(ni->last_access_time);
+	errno = 0;
+	if (ntfs_inode_set_times(ni, (const char *)times, sizeof(times), 0))
+		ret = neg_errno();
+	if (ntfs_inode_close(ni) && !ret)
+		ret = neg_errno();
+	return ret;
+}
+
+int nb_create_at(nb_vol *v, uint64_t dir, const char *mb, int is_dir,
+		 uint64_t *ref)
+{
+	ntfs_inode *dir_ni, *ni;
+	ntfschar *name;
+	int len;
+	int ret = to_name(v, mb, TRUE, &name, &len);
+
+	if (ret)
+		return ret;
+	ret = open_dir_ref(v, dir, &dir_ni);
+	if (!ret) {
+		ret = create_in(dir_ni, name, len, is_dir ? S_IFDIR : S_IFREG,
+				&ni);
+		if (ret) {
+			ntfs_inode_close(dir_ni);
+		} else {
+			*ref = MK_MREF(ni->mft_no,
+				       le16_to_cpu(ni->mrec->sequence_number));
+			if (mb[0] == '.')
+				set_hidden(ni, TRUE);
+			ret = close_created(ni, dir_ni);
+		}
+	}
+	ntfs_free(name);
+	return ret;
+}
+
+int nb_remove_at(nb_vol *v, uint64_t dir, const char *mb)
+{
+	ntfs_inode *dir_ni, *ni;
+	ntfschar *name;
+	u64 ref;
+	int len;
+	int ret = to_name(v, mb, FALSE, &name, &len);
+
+	if (ret)
+		return -ENOENT;
+	ret = open_dir_ref(v, dir, &dir_ni);
+	if (ret)
+		goto out;
+	errno = 0;
+	ref = lookup(dir_ni, name, len);
+	ni = NULL;
+	if (ref == (u64)-1 || !(ni = open_ref(v, ref)) ||
+	    ni->mft_no < FILE_first_user) {
+		ret = ni ? -EPERM : neg_errno();
+		if (ni)
+			ntfs_inode_close(ni);
+		ntfs_inode_close(dir_ni);
+		goto out;
+	}
+	errno = 0;
+	/* always closes both inodes */
+	if (ntfs_delete(v->vol, NULL, ni, dir_ni, name, len))
+		ret = neg_errno();
+out:
+	ntfs_free(name);
+	return ret;
+}
+
+int nb_move_at(nb_vol *v, uint64_t from_dir, const char *from, uint64_t to_dir,
+	       const char *to)
+{
+	ntfs_inode *dir_ni, *ni;
+	ntfschar *name;
+	uint64_t ref;
+	int len;
+	int ret = nb_child(v, from_dir, from, &ref);
+
+	if (ret)
+		return ret;
+	ret = to_name(v, to, TRUE, &name, &len);
+	if (ret)
+		return ret;
+	ret = open_dir_ref(v, to_dir, &dir_ni);
+	if (ret)
+		goto out;
+	errno = 0;
+	if (lookup(dir_ni, name, len) != (u64)-1)
+		ret = -EEXIST;
+	else if (errno != ENOENT)
+		ret = neg_errno();
+	ni = NULL;
+	if (!ret && !(ni = open_ref(v, ref)))
+		ret = neg_errno();
+	if (ret) {
+		ntfs_inode_close(dir_ni);
+		goto out;
+	}
+	errno = 0;
+	if (ntfs_link(ni, dir_ni, name, len))
+		ret = neg_errno();
+	else
+		ntfs_inode_update_times(dir_ni, NTFS_UPDATE_MCTIME);
+	/* Editors save to a dot file and rename it over the original. */
+	if (!ret && (from[0] == '.') != (to[0] == '.'))
+		set_hidden(ni, to[0] == '.');
+	/* dir first: syncing ni looks its name up in the parent index */
+	if (ntfs_inode_close(dir_ni) && !ret)
+		ret = neg_errno();
+	if (ntfs_inode_close(ni) && !ret)
+		ret = neg_errno();
+	if (!ret) {
+		ret = nb_remove_at(v, from_dir, from);
+		if (ret)
+			nb_remove_at(v, to_dir, to);
+	}
+out:
+	ntfs_free(name);
 	return ret;
 }

@@ -1,4 +1,5 @@
 use crate::fd_passing::receive_fd;
+use crate::mount::show_in_finder;
 use crate::{Drive, Error, OpenMode, RawVolume, Result, Volume};
 use plist::Value;
 use std::io::Read;
@@ -107,8 +108,11 @@ pub fn open_drive(id: &str, mode: OpenMode) -> Result<Box<dyn Volume>> {
     }
     let device = format!("/dev/r{id}");
     let opened = open_device(&device).and_then(|fd| RawVolume::open(fd, mode));
-    match opened {
-        Ok(v) => Ok(Box::new(v)),
+    let owned = id.to_owned();
+    // Ejected in Finder means "I am about to unplug it": power it down too.
+    let ejected = move || drop(eject(&owned));
+    match opened.and_then(|v| show_in_finder(v, ejected)) {
+        Ok(v) => Ok(v),
         Err(e) => {
             if mounted {
                 hand_back(id);

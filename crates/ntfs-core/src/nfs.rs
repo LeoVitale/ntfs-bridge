@@ -1,0 +1,1037 @@
+//! Serves an open volume to this computer's own NFS client, which is how it
+//! becomes a writable disk in Finder without a kernel extension.
+//!
+//! NFS version 3 (RFC 1813), only the parts a local mount uses. It listens on
+//! the loopback address, accepts mounts only until [`Server::seal`], and every
+//! file handle carries a random token, so other programs cannot walk in.
+
+use crate::{Error, Kind, Node, RawVolume, Ref, Result, Ticks, VolumeInfo};
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Largest read or write in one request.
+pub const MAX_IO: u32 = 1 << 20;
+const MAX_RECORD: usize = MAX_IO as usize + 4096;
+const MAX_REPLY_LISTING: usize = 256 * 1024;
+
+/// The volume is marked clean again after this long without changes, and
+/// flushed at least this often during a long copy.
+const QUIET: Duration = Duration::from_secs(1);
+const FLUSH_EVERY: Duration = Duration::from_secs(5);
+
+const NFS: u32 = 100_003;
+const MOUNT: u32 = 100_005;
+
+mod status {
+    pub const OK: u32 = 0;
+    pub const PERM: u32 = 1;
+    pub const NOENT: u32 = 2;
+    pub const IO: u32 = 5;
+    pub const NXIO: u32 = 6;
+    pub const ACCES: u32 = 13;
+    pub const EXIST: u32 = 17;
+    pub const NOTDIR: u32 = 20;
+    pub const ISDIR: u32 = 21;
+    pub const INVAL: u32 = 22;
+    pub const FBIG: u32 = 27;
+    pub const NOSPC: u32 = 28;
+    pub const ROFS: u32 = 30;
+    pub const NAMETOOLONG: u32 = 63;
+    pub const NOTEMPTY: u32 = 66;
+    pub const STALE: u32 = 70;
+    pub const BADHANDLE: u32 = 10001;
+    pub const NOTSUPP: u32 = 10004;
+    pub const TOOSMALL: u32 = 10005;
+}
+
+/// A status other than OK.
+struct Fail(u32);
+
+impl From<Error> for Fail {
+    fn from(e: Error) -> Self {
+        Fail(match e.code {
+            "not_found" => status::NOENT,
+            "exists" => status::EXIST,
+            "denied" | "special_file" => status::ACCES,
+            "no_space" => status::NOSPC,
+            "not_empty" => status::NOTEMPTY,
+            "read_only" => status::ROFS,
+            "bad_name" | "into_itself" => status::INVAL,
+            "wrong_kind" => status::NOTDIR,
+            "stale" => status::STALE,
+            "too_large" => status::FBIG,
+            "disconnected" => status::NXIO,
+            _ => status::IO,
+        })
+    }
+}
+
+type Reply<T = ()> = std::result::Result<T, Fail>;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+// ---------------------------------------------------------------------------
+// Wire format (XDR)
+
+struct Input<'a>(&'a [u8]);
+
+/// The request ends too early or makes no sense.
+struct Garbage;
+
+impl<'a> Input<'a> {
+    fn take(&mut self, n: usize) -> std::result::Result<&'a [u8], Garbage> {
+        if n > self.0.len() {
+            return Err(Garbage);
+        }
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Ok(head)
+    }
+    fn u32(&mut self) -> std::result::Result<u32, Garbage> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> std::result::Result<u64, Garbage> {
+        Ok(u64::from_be_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn opaque(&mut self) -> std::result::Result<&'a [u8], Garbage> {
+        let n = self.u32()? as usize;
+        let data = self.take(n)?;
+        self.take(n.wrapping_neg() % 4)?;
+        Ok(data)
+    }
+    fn option<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> std::result::Result<T, Garbage>,
+    ) -> std::result::Result<Option<T>, Garbage> {
+        Ok(if self.u32()? != 0 { Some(f(self)?) } else { None })
+    }
+}
+
+#[derive(Default)]
+struct Output(Vec<u8>);
+
+impl Output {
+    fn u32(&mut self, n: u32) -> &mut Self {
+        self.0.extend_from_slice(&n.to_be_bytes());
+        self
+    }
+    fn u64(&mut self, n: u64) -> &mut Self {
+        self.0.extend_from_slice(&n.to_be_bytes());
+        self
+    }
+    fn opaque(&mut self, data: &[u8]) -> &mut Self {
+        self.u32(data.len() as u32);
+        self.0.extend_from_slice(data);
+        self.0.resize(self.0.len() + data.len().wrapping_neg() % 4, 0);
+        self
+    }
+}
+
+/// Seconds between 1601 and 1970.
+const EPOCH_DIFF: i64 = 11_644_473_600;
+
+fn to_wire_time(t: Ticks) -> (u32, u32) {
+    let secs = t.div_euclid(10_000_000) - EPOCH_DIFF;
+    match u32::try_from(secs) {
+        Ok(s) => (s, t.rem_euclid(10_000_000) as u32 * 100),
+        Err(_) if secs < 0 => (0, 0),
+        Err(_) => (u32::MAX, 0),
+    }
+}
+
+fn from_wire_time(secs: u32, nanos: u32) -> Ticks {
+    (secs as i64 + EPOCH_DIFF) * 10_000_000 + (nanos / 100) as i64
+}
+
+fn now() -> Ticks {
+    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    from_wire_time(d.as_secs() as u32, d.subsec_nanos())
+}
+
+// ---------------------------------------------------------------------------
+// Names
+
+/// Characters a Mac allows and Windows does not, and the private code points
+/// macOS itself stores for them on Windows disks and shares. A slash typed in
+/// Finder arrives here as a colon.
+const MAPPED: [(char, char); 8] = [
+    ('"', '\u{f020}'),
+    ('*', '\u{f021}'),
+    (':', '\u{f022}'),
+    ('<', '\u{f023}'),
+    ('>', '\u{f024}'),
+    ('?', '\u{f025}'),
+    ('\\', '\u{f026}'),
+    ('|', '\u{f027}'),
+];
+const LAST_SPACE: char = '\u{f028}';
+const LAST_DOT: char = '\u{f029}';
+
+fn to_disk_name(raw: &[u8]) -> Reply<String> {
+    let name = std::str::from_utf8(raw).map_err(|_| Fail(status::INVAL))?;
+    if name.is_empty() || name.contains(['/', '\0']) {
+        return Err(Fail(status::INVAL));
+    }
+    let mut out: String = name
+        .chars()
+        .map(|c| match c {
+            '\u{1}'..='\u{1f}' => char::from_u32(0xf000 + c as u32).unwrap_or(c),
+            _ => MAPPED.iter().find(|m| m.0 == c).map_or(c, |m| m.1),
+        })
+        .collect();
+    let last = match out.chars().last() {
+        Some(' ') => Some(LAST_SPACE),
+        Some('.') if name != "." && name != ".." => Some(LAST_DOT),
+        _ => None,
+    };
+    if let Some(c) = last {
+        out.pop();
+        out.push(c);
+    }
+    if out.encode_utf16().count() > 255 {
+        return Err(Fail(status::NAMETOOLONG));
+    }
+    Ok(out)
+}
+
+fn to_mac_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '\u{f001}'..='\u{f01f}' => char::from_u32(c as u32 - 0xf000).unwrap_or(c),
+            LAST_SPACE => ' ',
+            LAST_DOT => '.',
+            _ => MAPPED.iter().find(|m| m.1 == c).map_or(c, |m| m.0),
+        })
+        .collect()
+}
+
+/// Windows housekeeping in the root folder, which it hides from people too.
+fn is_housekeeping(name: &str) -> bool {
+    name.eq_ignore_ascii_case("System Volume Information")
+        || name.eq_ignore_ascii_case("$RECYCLE.BIN")
+}
+
+// ---------------------------------------------------------------------------
+// Server
+
+struct Listed {
+    cookie: u64,
+    name: String,
+    node: Ref,
+}
+
+struct State {
+    /// None once stopped.
+    vol: Option<RawVolume>,
+    read_only: bool,
+    root: Ref,
+    /// Changes since the volume was last marked clean.
+    changed: bool,
+    last_change: Instant,
+    last_flush: Instant,
+    /// Recent directory listings, dropped whenever a name changes.
+    listings: VecDeque<(Ref, Arc<Vec<Listed>>)>,
+    /// Exclusive creations, to recognise a repeated request.
+    exclusive: VecDeque<(Ref, u64)>,
+    /// Replies to requests that must not run twice.
+    replies: VecDeque<((u32, u32), Vec<u8>)>,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    token: [u8; 16],
+    uid: u32,
+    gid: u32,
+    sealed: AtomicBool,
+    stopping: AtomicBool,
+    connections: Mutex<Vec<TcpStream>>,
+}
+
+pub struct Server {
+    port: u16,
+    shared: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Server {
+    /// Files appear as belonging to the user running this.
+    pub fn start(mut vol: RawVolume) -> Result<Self> {
+        use crate::Volume;
+        let read_only = vol.info()?.read_only;
+        let mut token = [0; 16];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut token)?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                root: vol.root(),
+                vol: Some(vol),
+                read_only,
+                changed: false,
+                last_change: Instant::now(),
+                last_flush: Instant::now(),
+                listings: VecDeque::new(),
+                exclusive: VecDeque::new(),
+                replies: VecDeque::new(),
+            }),
+            token,
+            uid: unsafe { libc::getuid() },
+            gid: unsafe { libc::getgid() },
+            sealed: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            connections: Mutex::new(Vec::new()),
+        });
+        let (a, b) = (shared.clone(), shared.clone());
+        let threads = vec![
+            std::thread::Builder::new().name("nfs-accept".into()).spawn(move || accept(a, listener))?,
+            std::thread::Builder::new().name("nfs-flush".into()).spawn(move || flush_loop(b))?,
+        ];
+        Ok(Self { port, shared, threads })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Refuses further mounts. Called as soon as ours is in place.
+    pub fn seal(&self) {
+        self.shared.sealed.store(true, SeqCst);
+    }
+
+    pub fn info(&self) -> Result<VolumeInfo> {
+        use crate::Volume;
+        match &mut lock(&self.shared.state).vol {
+            Some(v) => v.info(),
+            None => Err(Error::new("disconnected", "server stopped")),
+        }
+    }
+
+    /// Finishes pending changes and closes the volume. Unmount first. Safe to
+    /// call twice.
+    pub fn stop(&self) -> Result<()> {
+        use crate::Volume;
+        let (vol, marked) = self.finish();
+        marked.and(vol.map_or(Ok(()), |v| Box::new(v).close()))
+    }
+
+    /// Stops serving and gives the volume back, still open.
+    pub fn into_volume(self) -> Result<RawVolume> {
+        let (vol, marked) = self.finish();
+        marked?;
+        vol.ok_or_else(|| Error::new("disconnected", "server stopped"))
+    }
+
+    fn finish(&self) -> (Option<RawVolume>, Result<()>) {
+        use crate::Volume;
+        let mut state = lock(&self.shared.state);
+        let mut vol = state.vol.take();
+        let marked = match &mut vol {
+            Some(v) if state.changed => v.commit(),
+            _ => Ok(()),
+        };
+        drop(state);
+        if !self.shared.stopping.swap(true, SeqCst) {
+            for c in lock(&self.shared.connections).drain(..) {
+                let _ = c.shutdown(Shutdown::Both);
+            }
+            // Wakes the thread waiting in accept().
+            let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
+        }
+        (vol, marked)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.stop();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+fn accept(shared: Arc<Shared>, listener: TcpListener) {
+    for stream in listener.incoming() {
+        if shared.stopping.load(SeqCst) {
+            return;
+        }
+        let Ok(stream) = stream else { continue };
+        let _ = stream.set_nodelay(true);
+        let Ok(copy) = stream.try_clone() else { continue };
+        {
+            let mut open = lock(&shared.connections);
+            open.retain(|c| c.peer_addr().is_ok());
+            open.push(copy);
+        }
+        let shared = shared.clone();
+        let _ = std::thread::Builder::new().name("nfs-client".into()).spawn(move || {
+            let _ = serve(&shared, &stream);
+            let _ = stream.shutdown(Shutdown::Both);
+        });
+    }
+}
+
+fn flush_loop(shared: Arc<Shared>) {
+    while !shared.stopping.load(SeqCst) {
+        std::thread::sleep(Duration::from_millis(250));
+        let mut state = lock(&shared.state);
+        let _ = state.flush_if_due();
+    }
+}
+
+/// One connection: length-prefixed records in, records out, in order.
+fn serve(shared: &Shared, mut stream: &TcpStream) -> std::io::Result<()> {
+    let mut record = Vec::new();
+    loop {
+        record.clear();
+        loop {
+            let mut head = [0; 4];
+            stream.read_exact(&mut head)?;
+            let head = u32::from_be_bytes(head);
+            let len = (head & 0x7fff_ffff) as usize;
+            let start = record.len();
+            if start + len > MAX_RECORD {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            record.resize(start + len, 0);
+            stream.read_exact(&mut record[start..])?;
+            if head >> 31 == 1 {
+                break;
+            }
+        }
+        let Some(reply) = shared.call(&record) else {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        };
+        let mut framed = Vec::with_capacity(reply.len() + 4);
+        framed.extend_from_slice(&(reply.len() as u32 | 1 << 31).to_be_bytes());
+        framed.extend_from_slice(&reply);
+        stream.write_all(&framed)?;
+    }
+}
+
+fn accepted(xid: u32, code: u32) -> Output {
+    let mut out = Output::default();
+    out.u32(xid).u32(1).u32(0).u32(0).u32(0).u32(code);
+    out
+}
+
+impl Shared {
+    /// None if it is not a call at all.
+    fn call(&self, record: &[u8]) -> Option<Vec<u8>> {
+        let mut input = Input(record);
+        let mut header = || {
+            let xid = input.u32()?;
+            let (kind, rpc) = (input.u32()?, input.u32()?);
+            if kind != 0 || rpc != 2 {
+                return Err(Garbage);
+            }
+            let (program, version, proc) = (input.u32()?, input.u32()?, input.u32()?);
+            let flavor = input.u32()?;
+            let credential = input.opaque()?;
+            input.u32()?;
+            input.opaque()?;
+            let uid = if flavor == 1 { caller(credential)? } else { u32::MAX };
+            Ok((xid, program, version, proc, uid))
+        };
+        let (xid, program, version, proc, uid) = header().ok()?;
+        if program != NFS && program != MOUNT {
+            return Some(accepted(xid, 1).0);
+        }
+        if version != 3 {
+            return Some(accepted(xid, 2).u32(3).u32(3).0.clone());
+        }
+        let mut out = accepted(xid, 0);
+        if program == MOUNT {
+            return Some(match self.mount(proc, &mut out) {
+                true => out.0,
+                false => accepted(xid, 3).0,
+            });
+        }
+        if proc == 0 {
+            return Some(out.0);
+        }
+        if proc > 21 {
+            return Some(accepted(xid, 3).0);
+        }
+        let mut state = lock(&self.state);
+        let once = matches!(proc, 2 | 8 | 9 | 12 | 13 | 14);
+        if once {
+            if let Some((_, reply)) = state.replies.iter().find(|r| r.0 == (xid, proc)) {
+                return Some(reply.clone());
+            }
+        }
+        let start = out.0.len();
+        out.u32(status::OK);
+        let trusted = uid == self.uid || uid == 0;
+        let result = if !trusted && !matches!(proc, 1 | 18..=20) {
+            Ok(Err(Fail(status::ACCES)))
+        } else {
+            self.nfs(&mut state, proc, &mut input, &mut out)
+        };
+        match result {
+            Err(Garbage) => return Some(accepted(xid, 4).0),
+            Ok(Ok(())) => {}
+            Ok(Err(Fail(code))) => {
+                out.0.truncate(start);
+                // Every optional attribute that follows a failure: none.
+                let empty = match proc {
+                    1 => 0,
+                    3..=6 | 16..=20 => 1,
+                    14 => 4,
+                    15 => 3,
+                    _ => 2,
+                };
+                out.u32(code);
+                for _ in 0..empty {
+                    out.u32(0);
+                }
+            }
+        }
+        if once {
+            state.replies.push_back(((xid, proc), out.0.clone()));
+            if state.replies.len() > 128 {
+                state.replies.pop_front();
+            }
+        }
+        Some(out.0)
+    }
+
+    fn mount(&self, proc: u32, out: &mut Output) -> bool {
+        match proc {
+            0 | 3 | 4 => {}
+            1 if self.sealed.load(SeqCst) => {
+                out.u32(status::ACCES);
+            }
+            1 => {
+                let root = lock(&self.state).root;
+                out.u32(status::OK).opaque(&self.handle(root)).u32(1).u32(1);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn handle(&self, node: Ref) -> Vec<u8> {
+        [&self.token[..], &node.to_be_bytes()].concat()
+    }
+
+    fn node_of(&self, handle: &[u8]) -> Reply<Ref> {
+        match handle.split_at_checked(16) {
+            Some((token, node)) if token == self.token && node.len() == 8 => {
+                Ok(Ref::from_be_bytes(node.try_into().unwrap()))
+            }
+            _ => Err(Fail(status::BADHANDLE)),
+        }
+    }
+
+    fn attributes(&self, node: Ref, n: &Node, out: &mut Output) {
+        let dir = n.kind == Kind::Dir;
+        // NTFS has no Unix permissions: everything belongs to the person
+        // using the Mac, and programs stay runnable.
+        let mode = if n.kind == Kind::Special { 0 } else { 0o700 };
+        out.u32(if dir { 2 } else { 1 }).u32(mode).u32(if dir { 2 } else { 1 });
+        out.u32(self.uid).u32(self.gid);
+        out.u64(if dir { 4096 } else { n.size }).u64(n.allocated);
+        out.u64(0); // device numbers
+        out.u64(u64::from_be_bytes(self.token[..8].try_into().unwrap()));
+        out.u64(file_id(node));
+        for t in [n.accessed, n.modified, n.changed] {
+            let (s, ns) = to_wire_time(t);
+            out.u32(s).u32(ns);
+        }
+    }
+
+    fn some_attributes(&self, state: &mut State, node: Ref, out: &mut Output) {
+        match state.vol().and_then(|v| Ok(v.node(node)?)) {
+            Ok(n) => {
+                out.u32(1);
+                self.attributes(node, &n, out);
+            }
+            Err(_) => {
+                out.u32(0);
+            }
+        }
+    }
+
+    /// Attributes before and after a change, so the client keeps its cache.
+    fn change(&self, state: &mut State, node: Ref, before: Option<Node>, out: &mut Output) {
+        match before {
+            Some(n) => {
+                out.u32(1).u64(if n.kind == Kind::Dir { 4096 } else { n.size });
+                for t in [n.modified, n.changed] {
+                    let (s, ns) = to_wire_time(t);
+                    out.u32(s).u32(ns);
+                }
+            }
+            None => {
+                out.u32(0);
+            }
+        }
+        self.some_attributes(state, node, out);
+    }
+
+    /// The outer error is a malformed request, the inner one an ordinary
+    /// failure reported to the client.
+    fn nfs(&self, state: &mut State, proc: u32, input: &mut Input, out: &mut Output)
+        -> std::result::Result<Reply, Garbage> {
+        let handle = input.opaque()?;
+        // Arguments are read in full before anything happens.
+        Ok(match proc {
+            1 => self.node_of(handle).and_then(|node| {
+                let n = state.vol()?.node(node)?;
+                self.attributes(node, &n, out);
+                Ok(())
+            }),
+            2 => {
+                let set = SetAttributes::read(input)?;
+                let guard = input.option(|i| Ok((i.u32()?, i.u32()?)))?;
+                self.node_of(handle).and_then(|node| self.set_attributes(state, node, set, guard, out))
+            }
+            3 => {
+                let name = input.opaque()?;
+                self.node_of(handle).and_then(|dir| self.lookup(state, dir, name, out))
+            }
+            4 => {
+                let wanted = input.u32()?;
+                self.node_of(handle).and_then(|node| {
+                    let n = state.vol()?.node(node)?;
+                    let mut granted = wanted & if n.kind == Kind::Dir { 0x1f } else { 0x3d };
+                    if state.read_only {
+                        granted &= !0x1c;
+                    }
+                    if n.kind == Kind::Special {
+                        granted = 0;
+                    }
+                    out.u32(1);
+                    self.attributes(node, &n, out);
+                    out.u32(granted);
+                    Ok(())
+                })
+            }
+            6 => {
+                let (offset, count) = (input.u64()?, input.u32()?);
+                self.node_of(handle).and_then(|node| {
+                    let vol = state.vol()?;
+                    let n = vol.node(node)?;
+                    if n.kind == Kind::Dir {
+                        return Err(Fail(status::ISDIR));
+                    }
+                    let data = vol.read_at(node, offset, count.min(MAX_IO) as usize)?;
+                    out.u32(1);
+                    self.attributes(node, &n, out);
+                    out.u32(data.len() as u32);
+                    out.u32((offset.saturating_add(data.len() as u64) >= n.size) as u32);
+                    out.opaque(&data);
+                    Ok(())
+                })
+            }
+            7 => {
+                let (offset, count, _stable) = (input.u64()?, input.u32()?, input.u32()?);
+                let data = input.opaque()?;
+                let data = data.get(..count as usize).ok_or(Garbage)?;
+                self.node_of(handle).and_then(|node| {
+                    let before = state.changing()?.node(node)?;
+                    if before.kind == Kind::Dir {
+                        return Err(Fail(status::ISDIR));
+                    }
+                    if !data.is_empty() {
+                        state.vol()?.write_at(node, offset, data)?;
+                    }
+                    self.change(state, node, Some(before), out);
+                    // Already on the device, whose cache the flush thread
+                    // empties. A local Mac disk promises the same.
+                    out.u32(count).u32(2).u64(0);
+                    Ok(())
+                })
+            }
+            8 => {
+                let name = input.opaque()?;
+                let how = match input.u32()? {
+                    2 => Create::Exclusive(input.u64()?),
+                    mode => Create::File { guarded: mode == 1, set: SetAttributes::read(input)? },
+                };
+                self.node_of(handle).and_then(|dir| self.create(state, dir, name, how, out))
+            }
+            9 => {
+                let name = input.opaque()?;
+                let set = SetAttributes::read(input)?;
+                self.node_of(handle)
+                    .and_then(|dir| self.create(state, dir, name, Create::Dir(set), out))
+            }
+            12 | 13 => {
+                let name = input.opaque()?;
+                self.node_of(handle)
+                    .and_then(|dir| self.remove(state, dir, name, proc == 13, out))
+            }
+            14 => {
+                let from = input.opaque()?;
+                let (to_handle, to) = (input.opaque()?, input.opaque()?);
+                self.node_of(handle).and_then(|from_dir| {
+                    let to_dir = self.node_of(to_handle)?;
+                    let (from, to) = (to_disk_name(from)?, to_disk_name(to)?);
+                    let vol = state.changing()?;
+                    let (a, b) = (vol.node(from_dir)?, vol.node(to_dir)?);
+                    state.listings.clear();
+                    state.vol()?.replace(from_dir, &from, to_dir, &to)?;
+                    self.change(state, from_dir, Some(a), out);
+                    self.change(state, to_dir, Some(b), out);
+                    Ok(())
+                })
+            }
+            16 => {
+                let (cookie, _verifier, count) = (input.u64()?, input.u64()?, input.u32()?);
+                self.node_of(handle)
+                    .and_then(|dir| self.list(state, dir, cookie, count, false, out))
+            }
+            17 => {
+                let (cookie, _verifier) = (input.u64()?, input.u64()?);
+                let (_names, count) = (input.u32()?, input.u32()?);
+                self.node_of(handle)
+                    .and_then(|dir| self.list(state, dir, cookie, count, true, out))
+            }
+            18 => self.node_of(handle).and_then(|node| {
+                use crate::Volume;
+                let info = state.vol()?.info()?;
+                self.some_attributes(state, node, out);
+                out.u64(info.total).u64(info.free).u64(info.free);
+                // NTFS makes room for more files as long as there is space.
+                let files = info.free / 1024;
+                out.u64(files).u64(files).u64(files).u32(0);
+                Ok(())
+            }),
+            19 => self.node_of(handle).map(|node| {
+                self.some_attributes(state, node, out);
+                for n in [MAX_IO, MAX_IO, 4096, MAX_IO, MAX_IO, 4096, 65536] {
+                    out.u32(n);
+                }
+                out.u64(1 << 44).u32(0).u32(100).u32(0x18);
+            }),
+            20 => self.node_of(handle).map(|node| {
+                self.some_attributes(state, node, out);
+                // one link, 255 characters, no silent truncation, owner fixed,
+                // case ignored but kept
+                for n in [1, 255, 1, 1, 1, 1] {
+                    out.u32(n);
+                }
+            }),
+            21 => self.node_of(handle).and_then(|node| {
+                let n = state.vol()?.node(node)?;
+                self.change(state, node, Some(n), out);
+                out.u64(0);
+                Ok(())
+            }),
+            // links and devices
+            _ => Err(Fail(status::NOTSUPP)),
+        })
+    }
+
+    fn lookup(&self, state: &mut State, dir: Ref, name: &[u8], out: &mut Output) -> Reply {
+        let vol = state.vol()?;
+        let node = match name {
+            b"." => dir,
+            b".." => vol.node(dir)?.parent,
+            _ => vol.child(dir, &to_disk_name(name)?)?,
+        };
+        let n = vol.node(node)?;
+        out.opaque(&self.handle(node)).u32(1);
+        self.attributes(node, &n, out);
+        self.some_attributes(state, dir, out);
+        Ok(())
+    }
+
+    fn set_attributes(
+        &self,
+        state: &mut State,
+        node: Ref,
+        set: SetAttributes,
+        guard: Option<(u32, u32)>,
+        out: &mut Output,
+    ) -> Reply {
+        let before = state.vol()?.node(node)?;
+        if guard.is_some_and(|g| g != to_wire_time(before.changed)) {
+            return Err(Fail(10002)); // NFS3ERR_NOT_SYNC
+        }
+        // Owner and permissions have no place on this disk. Accepting them
+        // quietly, as macOS does on exFAT, is what lets copies succeed.
+        if !set.is_empty() {
+            let vol = state.changing()?;
+            set.apply(vol, node, before.kind)?;
+        }
+        self.change(state, node, Some(before), out);
+        Ok(())
+    }
+
+    fn create(&self, state: &mut State, dir: Ref, name: &[u8], how: Create, out: &mut Output)
+        -> Reply {
+        let disk = to_disk_name(name)?;
+        if name == b"." || name == b".." {
+            return Err(Fail(status::EXIST));
+        }
+        let before = state.changing()?.node(dir)?;
+        let existing = match state.vol()?.child(dir, &disk) {
+            Ok(node) => Some(node),
+            Err(e) if e.code == "not_found" => None,
+            Err(e) => return Err(e.into()),
+        };
+        let node = match (&how, existing) {
+            (Create::Exclusive(id), Some(node)) if state.exclusive.contains(&(node, *id)) => node,
+            (Create::File { guarded: false, set }, Some(node)) => {
+                let vol = state.vol()?;
+                let kind = vol.node(node)?.kind;
+                if kind != Kind::File {
+                    return Err(Fail(status::EXIST));
+                }
+                set.apply(vol, node, kind)?;
+                node
+            }
+            (_, Some(_)) => return Err(Fail(status::EXIST)),
+            (_, None) => {
+                state.listings.clear();
+                let kind = if matches!(how, Create::Dir(_)) { Kind::Dir } else { Kind::File };
+                let vol = state.vol()?;
+                let node = vol.create(dir, &disk, kind)?;
+                match &how {
+                    Create::File { set, .. } | Create::Dir(set) => set.apply(vol, node, kind)?,
+                    Create::Exclusive(id) => {
+                        state.exclusive.push_back((node, *id));
+                        if state.exclusive.len() > 64 {
+                            state.exclusive.pop_front();
+                        }
+                    }
+                }
+                node
+            }
+        };
+        let n = state.vol()?.node(node)?;
+        out.u32(1).opaque(&self.handle(node)).u32(1);
+        self.attributes(node, &n, out);
+        self.change(state, dir, Some(before), out);
+        Ok(())
+    }
+
+    fn remove(&self, state: &mut State, dir: Ref, name: &[u8], want_dir: bool, out: &mut Output)
+        -> Reply {
+        if name == b"." || name == b".." {
+            return Err(Fail(status::INVAL));
+        }
+        let name = to_disk_name(name)?;
+        let vol = state.changing()?;
+        let before = vol.node(dir)?;
+        let node = vol.child(dir, &name)?;
+        match (vol.node(node)?.kind == Kind::Dir, want_dir) {
+            (true, false) => return Err(Fail(status::PERM)),
+            (false, true) => return Err(Fail(status::NOTDIR)),
+            _ => {}
+        }
+        state.listings.clear();
+        state.vol()?.unlink(dir, &name)?;
+        self.change(state, dir, Some(before), out);
+        Ok(())
+    }
+
+    fn list(
+        &self,
+        state: &mut State,
+        dir: Ref,
+        cookie: u64,
+        max: u32,
+        plus: bool,
+        out: &mut Output,
+    ) -> Reply {
+        let parent = state.vol()?.node(dir)?.parent;
+        let listing = state.listing(dir)?;
+        let limit = out.0.len() + (max as usize).min(MAX_REPLY_LISTING);
+        self.some_attributes(state, dir, out);
+        out.u64(0);
+        let dots = [(1, ".", dir), (2, "..", parent)];
+        let from = listing.partition_point(|l| l.cookie <= cookie);
+        let entries = dots
+            .into_iter()
+            .filter(|d| d.0 > cookie)
+            .chain(listing[from..].iter().map(|l| (l.cookie, l.name.as_str(), l.node)));
+        let mut sent = 0;
+        let mut complete = true;
+        for (cookie, name, node) in entries {
+            let start = out.0.len();
+            out.u32(1).u64(file_id(node)).opaque(to_mac_name(name).as_bytes()).u64(cookie);
+            if plus {
+                match state.vol()?.node(node) {
+                    Ok(n) => {
+                        out.u32(1);
+                        self.attributes(node, &n, out);
+                        out.u32(1).opaque(&self.handle(node));
+                    }
+                    // Listed but damaged: let the client ask for it by name.
+                    Err(_) => {
+                        out.u32(0).u32(0);
+                    }
+                }
+            }
+            if out.0.len() + 8 > limit {
+                out.0.truncate(start);
+                complete = false;
+                break;
+            }
+            sent += 1;
+        }
+        if sent == 0 && !complete {
+            return Err(Fail(status::TOOSMALL));
+        }
+        out.u32(0).u32(complete as u32);
+        Ok(())
+    }
+}
+
+/// The user id in an AUTH_SYS credential.
+fn caller(credential: &[u8]) -> std::result::Result<u32, Garbage> {
+    let mut c = Input(credential);
+    c.u32()?;
+    c.opaque()?;
+    c.u32()
+}
+
+fn file_id(node: Ref) -> u64 {
+    node & 0xffff_ffff_ffff
+}
+
+enum Create {
+    File { guarded: bool, set: SetAttributes },
+    Exclusive(u64),
+    Dir(SetAttributes),
+}
+
+struct SetAttributes {
+    size: Option<u64>,
+    accessed: Option<Ticks>,
+    modified: Option<Ticks>,
+}
+
+impl SetAttributes {
+    fn read(input: &mut Input) -> std::result::Result<Self, Garbage> {
+        for _mode_owner_group in 0..3 {
+            input.option(Input::u32)?;
+        }
+        let size = input.option(Input::u64)?;
+        let mut time = || {
+            Ok(match input.u32()? {
+                0 => None,
+                1 => Some(now()),
+                _ => Some(from_wire_time(input.u32()?, input.u32()?)),
+            })
+        };
+        Ok(Self { size, accessed: time()?, modified: time()? })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.size.is_none() && self.accessed.is_none() && self.modified.is_none()
+    }
+
+    fn apply(&self, vol: &mut RawVolume, node: Ref, kind: Kind) -> Reply {
+        if let Some(size) = self.size {
+            if kind != Kind::File {
+                return Err(Fail(status::ISDIR));
+            }
+            vol.truncate(node, size)?;
+        }
+        if self.modified.is_some() || self.accessed.is_some() {
+            vol.set_times(node, self.modified, self.accessed)?;
+        }
+        Ok(())
+    }
+}
+
+impl State {
+    fn vol(&mut self) -> Reply<&mut RawVolume> {
+        self.vol.as_mut().ok_or(Fail(status::NXIO))
+    }
+
+    /// Call before every change.
+    fn changing(&mut self) -> Reply<&mut RawVolume> {
+        use crate::Volume;
+        if self.read_only {
+            return Err(Fail(status::ROFS));
+        }
+        if !self.changed {
+            self.vol()?.begin()?;
+            self.changed = true;
+            self.last_flush = Instant::now();
+        }
+        self.last_change = Instant::now();
+        self.vol()
+    }
+
+    fn flush_if_due(&mut self) -> Result<()> {
+        use crate::Volume;
+        let Some(vol) = self.vol.as_mut().filter(|_| self.changed) else { return Ok(()) };
+        if self.last_change.elapsed() >= QUIET {
+            vol.commit()?;
+            self.changed = false;
+        } else if self.last_flush.elapsed() >= FLUSH_EVERY {
+            // Still busy: write everything out, but stay marked as in use.
+            vol.begin()?;
+            self.last_flush = Instant::now();
+        }
+        Ok(())
+    }
+
+    /// Ordered by file, so that a listing resumes at the right place even
+    /// after entries were deleted in between.
+    fn listing(&mut self, dir: Ref) -> Reply<Arc<Vec<Listed>>> {
+        if let Some((_, l)) = self.listings.iter().find(|l| l.0 == dir) {
+            return Ok(l.clone());
+        }
+        let root = dir == self.root;
+        let mut children = self.vol()?.children(dir)?;
+        children.retain(|(name, _)| !(root && is_housekeeping(name)));
+        children.sort_by(|a, b| (file_id(a.1), &a.0).cmp(&(file_id(b.1), &b.0)));
+        let mut out: Vec<Listed> = Vec::with_capacity(children.len());
+        for (name, node) in children {
+            // Hard links in one folder share the file; the low bits differ.
+            let base = file_id(node) << 12;
+            let cookie = match out.last() {
+                Some(l) if l.cookie >= base => l.cookie + 1,
+                _ => base,
+            };
+            out.push(Listed { cookie, name, node });
+        }
+        let out = Arc::new(out);
+        self.listings.push_back((dir, out.clone()));
+        if self.listings.len() > 8 {
+            self.listings.pop_front();
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_round_trip() {
+        for name in ["a.txt", "12:30?.txt", "nota. ", "fim.", "a\\b|c", "ação", "\u{1}x"] {
+            let Ok(disk) = to_disk_name(name.as_bytes()) else { panic!("{name}") };
+            assert!(!disk.contains([':', '?', '\\', '|']) && !disk.ends_with(['.', ' ']), "{disk}");
+            assert_eq!(to_mac_name(&disk), name);
+        }
+        assert!(to_disk_name(b"a/b").is_err());
+        assert!(to_disk_name(b"\xff").is_err());
+        assert!(to_disk_name("é".repeat(256).as_bytes()).is_err());
+        assert!(to_disk_name("é".repeat(255).as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn times_round_trip() {
+        for t in [(0, 0), (1_800_000_000, 123_456_700), (u32::MAX, 0)] {
+            assert_eq!(to_wire_time(from_wire_time(t.0, t.1)), t);
+        }
+        assert_eq!(to_wire_time(0), (0, 0));
+    }
+}

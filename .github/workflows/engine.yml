@@ -81,6 +81,14 @@ jobs:
           diskutil mount "$id"
           ls "/Volumes/Viagem/mac/muitos" | wc -l | grep -qw 300
           hdiutil detach "${disk%s*}"
+      - name: Use it from Finder, without being root
+        run: |
+          set -euo pipefail
+          disk=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage disk.img | awk '/Windows_NTFS/ {print $1}')
+          id=${disk#/dev/}
+          # Stands in for the password prompt, which nobody can answer here.
+          sudo chown "$USER" "/dev/$id" "/dev/r$id"
+          target/debug/examples/disk_check finder "$id" finder
           mv disk.img disk.vhd
       - uses: actions/upload-artifact@v7
         with: { name: disk-mac, path: disk.vhd, retention-days: 3 }
@@ -109,7 +117,7 @@ jobs:
           fsutil dirty query $drive
           chkdsk $drive
           if ($LASTEXITCODE) { throw "chkdsk found problems: $LASTEXITCODE" }
-          foreach ($tag in 'windows', 'mac') {
+          foreach ($tag in 'windows', 'mac', 'finder') {
             target\debug\examples\disk_check.exe verify $drive $tag
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }

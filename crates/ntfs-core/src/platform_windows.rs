@@ -62,6 +62,7 @@ fn info(id: &str) -> Result<VolumeInfo> {
         free,
         read_only,
         read_only_reason: read_only.then_some("read_only"),
+        location: Some(format!("{id}\\")),
     })
 }
 

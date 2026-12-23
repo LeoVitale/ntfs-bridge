@@ -9,6 +9,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::NonNull;
 use unicode_normalization::UnicodeNormalization;
 
+#[path = "nodes.rs"]
+mod nodes;
+pub use nodes::{Node, Ref, Ticks};
+
 #[repr(C)]
 struct NbVol {
     _private: [u8; 0],
@@ -71,6 +75,7 @@ fn check(ret: c_int) -> Result<()> {
         E_HIBERNATED => Err(Error::new("hibernated", "Windows still holds cached metadata")),
         E_REPARSE => Err(Error::new("special_file", "reparse point")),
         E_BADNAME => Err(Error::new("bad_name", "name not allowed on Windows")),
+        e if -e == libc::ESTALE => Err(Error::new("stale", "the file no longer exists")),
         e if -e == libc::EINVAL => Err(Error::new("not_ntfs", "invalid argument or not NTFS")),
         e => Err(std::io::Error::from_raw_os_error(-e).into()),
     }
@@ -87,14 +92,18 @@ fn as_is(path: &str) -> Result<CString> {
     CString::new(path).map_err(|_| Error::new("bad_name", "NUL in name"))
 }
 
+fn kind(n: i32) -> Kind {
+    match n {
+        0 => Kind::File,
+        1 => Kind::Dir,
+        _ => Kind::Special,
+    }
+}
+
 fn entry(name: String, st: &NbStat) -> Entry {
     Entry {
         name,
-        kind: match st.kind {
-            0 => Kind::File,
-            1 => Kind::Dir,
-            _ => Kind::Special,
-        },
+        kind: kind(st.kind),
         size: st.size.max(0) as u64,
         modified_ms: st.mtime_ms,
         hidden: st.attrs & 0x6 != 0, // hidden or system
@@ -218,6 +227,7 @@ impl Volume for RawVolume {
             free: info.free.max(0) as u64,
             read_only: info.readonly != 0,
             read_only_reason: self.reason,
+            location: None,
         })
     }
 

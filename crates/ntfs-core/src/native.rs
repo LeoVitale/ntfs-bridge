@@ -58,7 +58,7 @@ fn entry(name: String, m: &fs::Metadata) -> Entry {
         (m.file_attributes() & 0x6 != 0, m.file_attributes() & 0x400 != 0)
     };
     #[cfg(not(windows))]
-    let (hidden, reparse) = (false, m.is_symlink());
+    let (hidden, reparse) = (name.starts_with('.'), m.is_symlink());
     Entry {
         kind: match () {
             _ if reparse => Kind::Special,

@@ -22,6 +22,8 @@ pub struct VolumeInfo {
     pub read_only: bool,
     /// Why writing is off: `unclean` or `hibernated`.
     pub read_only_reason: Option<&'static str>,
+    /// Where Finder or Explorer shows it. None if only the app can see it.
+    pub location: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -71,6 +73,11 @@ pub trait Volume: Send {
         Ok(())
     }
     fn commit(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Takes the volume out of Finder. Fails with `busy`, leaving everything
+    /// as it was, while some program uses it. `close` does not wait for that.
+    fn detach(&mut self) -> Result<()> {
         Ok(())
     }
     fn close(self: Box<Self>) -> Result<()>;

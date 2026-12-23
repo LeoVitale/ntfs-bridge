@@ -4,6 +4,8 @@
 //!   disk_check list
 //!   disk_check write  <drive> <tag>   creates /<tag> and checks it
 //!   disk_check verify <drive> <tag>   checks /<tag> written elsewhere
+//!   disk_check finder <drive> <tag>   macOS: works on it through Finder, then
+//!                                     ejects it there and leaves /<tag>
 
 use ntfs_core::*;
 use std::fs;
@@ -50,6 +52,39 @@ fn verify(v: &mut dyn Volume, tag: &str) {
     println!("{tag}: ok");
 }
 
+fn finder(mut v: Box<dyn Volume>, id: &str, tag: &str) {
+    let run = |program: &str, args: &[&str]| {
+        std::process::Command::new(program).args(args).status().unwrap().success()
+    };
+    let place = v.info().unwrap().location.expect("not mounted");
+    let local = tempfile::tempdir().unwrap();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/support/finder_check.sh");
+    assert!(run("bash", &[script, &place, local.path().to_str().unwrap()]));
+
+    println!("--- An open file keeps the drive from being taken away");
+    let held = fs::File::create(format!("{place}/aberto.txt")).unwrap();
+    assert_eq!(v.detach().unwrap_err().code, "busy");
+    drop(held);
+    build(&Path::new(&place).join(tag));
+    verify(&mut *v, tag);
+    v.detach().unwrap();
+    v.close().unwrap();
+    assert!(!Path::new(&place).exists());
+
+    println!("--- Everything is there after opening again; then eject in Finder");
+    let mut v = open_drive(id, OpenMode::Auto).unwrap();
+    assert!(!v.info().unwrap().read_only);
+    verify(&mut *v, tag);
+    let name = Path::new(&place).file_name().unwrap().to_str().unwrap();
+    if !run("osascript", &["-e", &format!("tell application \"Finder\" to eject disk \"{name}\"")]) {
+        println!("Finder did not eject it, using umount");
+        assert!(run("/sbin/umount", &[&place]));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert_eq!(v.info().unwrap_err().code, "disconnected");
+    assert!(!list_drives().unwrap().iter().any(|d| d.id == id), "still powered");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -64,6 +99,9 @@ fn main() {
 
     let mut v = open_drive(id, OpenMode::Auto).unwrap();
     println!("{:?}", v.info().unwrap());
+    if cmd == "finder" {
+        return finder(v, id, tag);
+    }
     if cmd == "write" {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join(tag);

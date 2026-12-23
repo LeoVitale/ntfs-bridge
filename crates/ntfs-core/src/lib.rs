@@ -2,12 +2,17 @@
 //!
 //! * Windows: the system driver, through `std::fs`.
 //! * macOS (and Linux, for tests): the bundled ntfs-3g library working
-//!   directly on the partition, with no kernel extension.
+//!   directly on the partition, with no kernel extension. On macOS the volume
+//!   is then served to Finder by a small file server inside this process.
 
 mod error;
 mod ops;
 mod volume;
 
+#[cfg(target_os = "macos")]
+mod mount;
+#[cfg(unix)]
+mod nfs;
 #[cfg(unix)]
 mod raw;
 #[cfg(any(target_os = "macos", all(unix, test)))]
@@ -29,5 +34,7 @@ pub use native::NativeVolume;
 pub use ops::{delete, export, import, Control, Conflict, Progress};
 pub use platform::{eject, hand_back, list_drives, open_drive};
 #[cfg(unix)]
-pub use raw::RawVolume;
+pub use nfs::Server;
+#[cfg(unix)]
+pub use raw::{Node, RawVolume, Ref, Ticks};
 pub use volume::{join, Drive, Entry, Kind, OpenMode, Volume, VolumeInfo};
