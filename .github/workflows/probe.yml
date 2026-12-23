@@ -14,3 +14,4 @@ jobs:
           id=${disk#/dev/}
           sudo chown "$USER" "/dev/$id" "/dev/r$id"
           target/release/examples/disk_check finder "$id" finder || true
+# 2
