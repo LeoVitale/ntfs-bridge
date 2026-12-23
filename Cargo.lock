@@ -1738,6 +1738,7 @@ name = "ntfs-bridge"
 version = "0.2.1"
 dependencies = [
  "ntfs-core",
+ "objc2-foundation",
  "serde",
  "tauri",
  "tauri-build",

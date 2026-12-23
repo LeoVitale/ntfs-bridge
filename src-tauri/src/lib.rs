@@ -12,7 +12,22 @@ fn show_window(app: &tauri::AppHandle) {
     }
 }
 
+/// Finder's copies run through this app, usually behind other windows, where
+/// macOS would otherwise slow it down (App Nap).
+#[cfg(target_os = "macos")]
+fn stay_awake() {
+    use objc2_foundation::{ns_string, NSActivityOptions, NSProcessInfo};
+    let activity = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+        NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+        ns_string!("Serving a drive to Finder"),
+    );
+    // For as long as the app runs.
+    std::mem::forget(activity);
+}
+
 pub fn run() {
+    #[cfg(target_os = "macos")]
+    stay_awake();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(Sessions::default()))

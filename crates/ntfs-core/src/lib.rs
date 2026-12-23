@@ -6,6 +6,8 @@
 //!   is then served to Finder by a small file server inside this process.
 
 mod error;
+#[cfg(unix)]
+mod log;
 mod ops;
 mod volume;
 

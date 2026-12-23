@@ -5,6 +5,7 @@
 //! the loopback address, accepts mounts only until [`Server::seal`], and every
 //! file handle carries a random token, so other programs cannot walk in.
 
+use crate::log::log;
 use crate::{Error, Kind, Node, RawVolume, Ref, Result, Ticks, VolumeInfo};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -66,7 +67,7 @@ struct Fail(u32);
 
 impl From<Error> for Fail {
     fn from(e: Error) -> Self {
-        Fail(match e.code {
+        let code = match e.code {
             "not_found" => status::NOENT,
             "exists" => status::EXIST,
             "denied" | "special_file" => status::ACCES,
@@ -79,7 +80,11 @@ impl From<Error> for Fail {
             "too_large" => status::FBIG,
             "disconnected" => status::NXIO,
             _ => status::IO,
-        })
+        };
+        if matches!(code, status::IO | status::NXIO) {
+            log(format_args!("the drive refused something: {} {}", e.code, e.detail));
+        }
+        Fail(code)
     }
 }
 
@@ -453,7 +458,10 @@ fn accept(shared: Arc<Shared>, listener: TcpListener) {
         }
         let shared = shared.clone();
         let _ = std::thread::Builder::new().name("nfs-client".into()).spawn(move || {
-            let _ = serve(&shared, &stream);
+            let ended = serve(&shared, &stream);
+            if !shared.stopping.load(SeqCst) {
+                log(format_args!("macOS hung up: {ended:?}"));
+            }
             let _ = stream.shutdown(Shutdown::Both);
         });
     }
@@ -463,7 +471,14 @@ fn flush_loop(shared: Arc<Shared>) {
     while !shared.stopping.load(SeqCst) {
         std::thread::sleep(Duration::from_millis(250));
         let mut state = lock(&shared.state);
-        let _ = state.flush_if_due();
+        let start = Instant::now();
+        let result = state.flush_if_due();
+        if let Err(e) = result {
+            log(format_args!("saving the volume failed: {} {}", e.code, e.detail));
+        }
+        if start.elapsed() >= Duration::from_secs(1) {
+            log(format_args!("saving the volume took {:?}", start.elapsed()));
+        }
     }
 }
 
@@ -613,10 +628,13 @@ impl Shared {
             let reply = reply.unwrap_or_else(|| {
                 // Without an answer macOS would wait and then drop the disk.
                 catch_unwind(AssertUnwindSafe(|| self.call(&call, &job.record)))
-                    .unwrap_or_else(|_| call.failure(status::IO))
+                    .unwrap_or_else(|_| {
+                        log(format_args!("request {} crashed", call.proc));
+                        call.failure(status::IO)
+                    })
             });
             if since.elapsed() >= PATIENCE {
-                eprintln!("request {} took {:?}", call.proc, since.elapsed());
+                log(format_args!("request {} took {:?}", call.proc, since.elapsed()));
             }
             let mut work = lock(&self.work);
             let Some(running) = work.running.take() else { continue };
@@ -642,6 +660,7 @@ impl Shared {
                 !r.put_off && r.call.is_nfs() && r.since.elapsed() >= PATIENCE
             });
             let (peer, reply) = if let Some(r) = running {
+                log(format_args!("the drive is slow: request {} put off", r.call.proc));
                 r.put_off = true;
                 (r.peer.clone(), r.call.failure(status::LATER))
             } else if let Some(i) = work.waiting.iter().position(|j| j.call.is_nfs()) {

@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>LSAppNapIsDisabled</key>
+	<true/>
 	<key>NSRemovableVolumesUsageDescription</key>
 	<string>O NTFS Bridge precisa acessar o drive externo para ler e gravar seus arquivos.</string>
 	<key>NSNetworkVolumesUsageDescription</key>

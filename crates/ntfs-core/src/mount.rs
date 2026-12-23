@@ -2,6 +2,7 @@
 //! with the system's NFS client in the person's home folder. Needs neither
 //! administrator rights nor anything installed.
 
+use crate::log::log;
 use crate::{Entry, Error, NativeVolume, RawVolume, Result, Server, Volume, VolumeInfo};
 use std::ffi::CStr;
 use std::io::Read;
@@ -38,7 +39,7 @@ pub fn show_in_finder(
     let path = match mount_point(&info.label) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("no folder to mount on: {e}");
+            log(format_args!("no folder to mount on: {e}"));
             return Ok(Box::new(vol));
         }
     };
@@ -46,10 +47,11 @@ pub fn show_in_finder(
     let result = mount(server.port(), &path, info.read_only);
     server.seal();
     if let Err(e) = result {
-        eprintln!("mount failed: {e}");
+        log(format_args!("mount failed: {e}"));
         let _ = std::fs::remove_dir(&path);
         return Ok(Box::new(server.into_volume()?));
     }
+    log(format_args!("in Finder: {} of {} bytes free", info.free, info.total));
     let mount = Arc::new(Mount { path: path.clone(), server, attached: Mutex::new(true) });
     let watched = mount.clone();
     std::thread::Builder::new()
@@ -72,6 +74,7 @@ impl Mount {
         for tick in 1u64.. {
             std::thread::sleep(Duration::from_millis(500));
             if !self.server.is_connected() || (tick % 10 == 0 && !connected()) {
+                log(format_args!("the drive is gone"));
                 // The cable was pulled: nothing left to wait for.
                 let _ = self.detach(true);
                 return;
@@ -81,6 +84,7 @@ impl Mount {
                 return;
             }
             if !is_mounted(&self.path) {
+                log(format_args!("taken out of Finder"));
                 *attached = false;
                 let _ = self.server.stop();
                 let _ = std::fs::remove_dir(&self.path);
@@ -181,7 +185,7 @@ fn mount(port: u16, path: &Path, read_only: bool) -> Result<()> {
     let named = format!("{options},localhost,inet");
     let source = format!("{}:/", server_name(&label));
     run(Command::new("/sbin/mount_nfs").args(["-o", &named, "--", &source]).arg(path)).or_else(|e| {
-        eprintln!("mount with the drive's name failed: {e}");
+        log(format_args!("mount with the drive's name failed: {e}"));
         run(Command::new("/sbin/mount_nfs").args(["-o", &options, "127.0.0.1:/"]).arg(path))
     })
 }
