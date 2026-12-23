@@ -16,3 +16,4 @@ jobs:
           for h in 127.0.0.1 Viagem "Fotos e Vídeos" "SSD - A & b (1)"; do
             echo "=== host $h"; NB_HOST="$h" target/debug/examples/disk_check finder "$id" finder 2>&1 || true
           done
+# 2

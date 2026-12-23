@@ -5,9 +5,9 @@ osascript -l JavaScript -e "ObjC.import('Foundation'); var u=\$.NSURL.fileURLWit
 osascript -e 'tell application "Finder"
 close every window
 open (POSIX file "'"$drive"'" as alias)
-set bounds of front window to {0, 40, 900, 420}
+set bounds of front window to {0, 30, 620, 990}
 make new Finder window to computer container
-set bounds of front window to {0, 430, 900, 800}
+set bounds of front window to {630, 30, 1250, 700}
 activate
 get name of every disk
 end tell'
