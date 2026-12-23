@@ -1,11 +1,13 @@
-d=$1; cd "$d"
+d=$1; cd "$d"; l=$2
 t() { echo "\$ $*"; "$@" 2>&1; echo "  -> $?"; }
-echo x > a.txt
-t xattr -w com.example.nota ola a.txt; ls -la@
-t xattr -w com.example.nota ola a.txt
-t xattr -p com.example.nota a.txt
-mkdir pasta; t xattr -w com.example.nota ola pasta
-echo y > "b c.txt"; t xattr -w user.x 1 "b c.txt"
-echo y > l.txt; t xattr -w com.apple.metadata:_kMDItemUserTags '("Red\n6")' l.txt
-echo z > /tmp/loc; xattr -w com.example.k v /tmp/loc; t cp -p /tmp/loc loc; t xattr -l loc
-ls -la@; rm -v a.txt; ls -la; id
+mkdir -p "$l/tree/muitos"; for i in 1 2 3 4 5 6 7 8; do echo "n $i" > "$l/tree/muitos/arquivo $i.txt"; done
+ls -la@ "$l/tree/muitos" | head -4
+cp -Rp "$l/tree" cp; ls -la@ cp/muitos | head -5
+t xattr -w com.example.nota "olá" "$d/cp/muitos/arquivo 1.txt"
+t xattr -w com.example.nota "ola" "$d/cp/muitos/arquivo 2.txt"
+cp -R "$l/tree" cp2
+t xattr -w com.example.nota "ola" "$d/cp2/muitos/arquivo 2.txt"
+osascript -e "tell application \"Finder\" to duplicate (POSIX file \"$l/tree\" as alias) to (POSIX file \"$d\" as alias)"
+t xattr -w com.example.nota "ola" "$d/cp2/muitos/arquivo 3.txt"
+t xattr -w com.example.nota "ola" "$d/tree/muitos/arquivo 3.txt"
+ls -la@ tree/muitos | head -8
