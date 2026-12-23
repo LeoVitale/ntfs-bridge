@@ -17,3 +17,4 @@ jobs:
           NFS_TRACE=1 target/debug/examples/disk_check finder "$id" finder
 # 2
 # 3
+# 4

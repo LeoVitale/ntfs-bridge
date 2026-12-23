@@ -1,9 +1,9 @@
 d=$1; cd "$d"; l=$2
 t() { "$@" >/tmp/o 2>&1; r=$?; echo "$r  \$ $*  $(grep -o 'Errno.*' /tmp/o | cut -c1-40)"; }
 x() { t xattr -w com.example.nota ola "$1"; }
-mkdir -p "$l/s"; echo 1 > "$l/s/1"; ls -laOe "$l/s"; stat -f '%N %Sf %f %p' "$l/s" "$l/s/1"
-cp -Rp "$l/s" A; ls -laOe A; stat -f '%N %Sf %f %p %u %g' A A/1; x A/1; echo n > A/new; x A/new; x A; sleep 1; x A/1; touch A/z; x A/1
-mkdir B; cp -p "$l/s/1" B/1; x B/1
-mkdir C; echo 1 > C/1; chmod 755 C; x C/1; echo 1 > C/2; chown $(id -u):$(id -g) C; x C/2; echo 1 > C/3; touch -r "$l/s" C; x C/3
-mkdir D; echo 1 > D/1; chmod 644 D/1; x D/1; echo 1 > D/2; touch -r "$l/s/1" D/2; x D/2; echo 1 > D/3; chown $(id -u):$(id -g) D/3; x D/3; echo 1 > D/4; chflags 0 D/4; x D/4; 
-mkdir E; echo 1 > E/1; chmod -N E/1; x E/1; chmod -N E; x E/1; echo 2 >E/2; chflags 0 E; x E/2
+mkdir F; echo 1 > F/1; echo 1 > F/2; ls -l@ F >/dev/null; x F/1; x F/1; sleep 2; x F/1; x F/2
+mkdir -p "$l/s/m"; for i in 1 2 3 4 5 6 7 8; do echo $i > "$l/s/m/$i"; done
+cp -Rp "$l/s" G; x G/m/1; x G/m/2; sleep 3; x G/m/1; sleep 5; x G/m/1; x G/m/3; ls -la@ G/m | head -20; echo x >> G/m/4; x G/m/4; mv G/m/5 G/m/55; x G/m/55; touch G/m/6; x G/m/6; t touch G/m/._7; ls -la G/m
+mkdir G/m/novo; x G/m/novo; echo > G/m/novo.txt; x G/m/novo.txt; x G; x G/m
+cp -Rp "$l/s/m" H; x H/1; x H/2
+sudo log show --last 1m --predicate 'process == "kernel" AND (eventMessage CONTAINS "xattr" OR eventMessage CONTAINS "Sandbox" OR eventMessage CONTAINS "System Policy")' --style compact | tail -15 | cut -c1-220
