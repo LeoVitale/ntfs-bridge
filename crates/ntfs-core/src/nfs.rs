@@ -221,6 +221,19 @@ fn is_housekeeping(name: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Server
 
+struct Trace { proc: u32, t0: Instant, waited: Duration, at: u64, len: usize }
+static STATS: Mutex<Option<(Instant, u64, u64, Duration, Duration)>> = Mutex::new(None);
+impl Drop for Trace {
+    fn drop(&mut self) {
+        let total = self.t0.elapsed();
+        if total.as_millis() > 200 { eprintln!("TRACE slow proc {} total {:?} waited {:?} len {} {}", self.proc, total, self.waited, self.len, self.at); }
+        let mut s = lock(&STATS);
+        let x = s.get_or_insert((Instant::now(), 0, 0, Duration::ZERO, Duration::ZERO));
+        x.1 += 1; x.2 += self.len as u64; x.3 += total; x.4 = x.4.max(total);
+        if x.0.elapsed().as_secs() >= 5 { eprintln!("TRACE 5s: {} calls {} MB busy {:?} worst {:?}", x.1, x.2 >> 20, x.3, x.4); *s = None; }
+    }
+}
+
 struct Listed {
     cookie: u64,
     name: String,
@@ -377,7 +390,9 @@ fn accept(shared: Arc<Shared>, listener: TcpListener) {
         }
         let shared = shared.clone();
         let _ = std::thread::Builder::new().name("nfs-client".into()).spawn(move || {
-            let _ = serve(&shared, &stream);
+            eprintln!("TRACE connection opened");
+            let r = serve(&shared, &stream);
+            eprintln!("TRACE connection ended {r:?}");
             let _ = stream.shutdown(Shutdown::Both);
         });
     }
@@ -387,7 +402,9 @@ fn flush_loop(shared: Arc<Shared>) {
     while !shared.stopping.load(SeqCst) {
         std::thread::sleep(Duration::from_millis(250));
         let mut state = lock(&shared.state);
-        let _ = state.flush_if_due();
+        let t = Instant::now();
+        let r = state.flush_if_due();
+        if t.elapsed().as_millis() > 20 || r.is_err() { eprintln!("TRACE {:?} flush took {:?} {:?}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(), t.elapsed(), r); }
     }
 }
 
@@ -465,7 +482,11 @@ impl Shared {
         if proc > 21 {
             return Some(accepted(xid, 3).0);
         }
+        let t0 = Instant::now();
         let mut state = lock(&self.state);
+        let waited = t0.elapsed();
+        let at = u64::from_be_bytes(record.get(record.len().min(200)..record.len().min(208)).and_then(|b| b.try_into().ok()).unwrap_or([0; 8]));
+        let _trace = Trace { proc, t0, waited, at, len: record.len() };
         let once = matches!(proc, 2 | 8 | 9 | 12 | 13 | 14);
         if once {
             if let Some((_, reply)) = state.replies.iter().find(|r| r.0 == (xid, proc)) {
@@ -485,6 +506,7 @@ impl Shared {
             Ok(Ok(())) => {}
             Ok(Err(Fail(code))) => {
                 out.0.truncate(start);
+                if !matches!(code, 2) { eprintln!("TRACE fail proc {proc} code {code}"); }
                 // Every optional attribute that follows a failure: none.
                 let empty = match proc {
                     1 => 0,
@@ -597,6 +619,7 @@ impl Shared {
             2 => {
                 let set = SetAttributes::read(input)?;
                 let guard = input.option(|i| Ok((i.u32()?, i.u32()?)))?;
+                if let Some(size) = set.size { eprintln!("TRACE setsize {size}"); }
                 self.node_of(handle).and_then(|node| self.set_attributes(state, node, set, guard, out))
             }
             3 => {
