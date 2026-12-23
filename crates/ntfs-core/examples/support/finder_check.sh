@@ -8,8 +8,9 @@ failed=0
 # run tells everything. In the background because `set -e` is off inside `||`.
 step() {
   echo "--- $1"
-  local start=$SECONDS
-  ( set -euo pipefail; eval "$(cat)" ) &
+  local start=$SECONDS body
+  body=$(cat)
+  ( set -euo pipefail; eval "$body" ) &
   wait $! || { echo "FAILED: $1"; failed=1; }
   echo "    $((SECONDS - start)) s"
 }
