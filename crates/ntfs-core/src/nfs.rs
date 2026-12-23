@@ -479,6 +479,7 @@ impl Shared {
             Err(Garbage) => return Some(accepted(xid, 4).0),
             Ok(Ok(())) => {}
             Ok(Err(Fail(code))) => {
+                if std::env::var_os("NFS_TRACE").is_some() { eprintln!("nfs proc {proc} -> {code}"); }
                 out.0.truncate(start);
                 // Every optional attribute that follows a failure: none.
                 let empty = match proc {
