@@ -475,11 +475,14 @@ impl Shared {
         } else {
             self.nfs(&mut state, proc, &mut input, &mut out)
         };
+        if std::env::var_os("NFS_TRACE").is_some() {
+            let text: String = record[record.len().saturating_sub(150).max(100)..].iter().filter(|b| b.is_ascii_graphic()).map(|b| *b as char).collect();
+            eprintln!("nfs {proc} uid {uid} -> {} {}", match &result { Ok(Err(f)) => f.0, Ok(_) => 0, _ => 1 }, &text[text.len().saturating_sub(40)..]);
+        }
         match result {
             Err(Garbage) => return Some(accepted(xid, 4).0),
             Ok(Ok(())) => {}
             Ok(Err(Fail(code))) => {
-                if std::env::var_os("NFS_TRACE").is_some() { eprintln!("nfs proc {proc} -> {code}"); }
                 out.0.truncate(start);
                 // Every optional attribute that follows a failure: none.
                 let empty = match proc {

@@ -14,7 +14,8 @@ jobs:
           id=${disk#/dev/}; diskutil info $id
           sudo chown "$USER" "/dev/$id" "/dev/r$id"
           cp crates/ntfs-core/examples/support/probe.sh crates/ntfs-core/examples/support/finder_check.sh
-          NFS_TRACE=1 target/debug/examples/disk_check finder "$id" finder
+          NFS_TRACE=1 target/debug/examples/disk_check finder "$id" finder 2>&1
 # 2
 # 3
 # 4
+# 5
