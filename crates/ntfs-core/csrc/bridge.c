@@ -481,6 +481,20 @@ int nb_close(nb_vol *v)
 	return ret;
 }
 
+int nb_alive(nb_vol *v)
+{
+#ifdef __APPLE__
+	uint32_t bs;
+
+	/* The name in /dev stays as long as we hold the device open. */
+	return !ioctl(BDEV(v->vol->dev)->fd, DKIOCGETBLOCKSIZE, &bs) ||
+	       errno == ENOTTY;
+#else
+	(void)v;
+	return 1;
+#endif
+}
+
 int nb_volume_info(nb_vol *v, nb_info *info)
 {
 	ntfs_volume *vol = v->vol;

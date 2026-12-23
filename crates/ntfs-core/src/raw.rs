@@ -49,6 +49,7 @@ type SourceCb = extern "C" fn(*mut c_void, *mut c_void, usize) -> i64;
 extern "C" {
     fn nb_open(fd: c_int, flags: c_int, out: *mut *mut NbVol) -> c_int;
     fn nb_close(v: *mut NbVol) -> c_int;
+    fn nb_alive(v: *mut NbVol) -> c_int;
     fn nb_volume_info(v: *mut NbVol, info: *mut NbInfo) -> c_int;
     fn nb_begin(v: *mut NbVol) -> c_int;
     fn nb_commit(v: *mut NbVol) -> c_int;
@@ -151,6 +152,11 @@ impl RawVolume {
         check(unsafe { nb_open(fd.into_raw_fd(), flags, &mut out) })?;
         let vol = NonNull::new(out).ok_or_else(|| Error::new("io", "no volume"))?;
         Ok(Self { vol, reason })
+    }
+
+    /// False once the drive was unplugged.
+    pub fn is_connected(&mut self) -> bool {
+        unsafe { nb_alive(self.ptr()) != 0 }
     }
 
     fn ptr(&mut self) -> *mut NbVol {

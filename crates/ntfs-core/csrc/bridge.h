@@ -41,6 +41,9 @@ typedef int64_t (*nb_source_cb)(void *ctx, void *buf, size_t cap);
 /* Takes ownership of fd, also on failure. */
 int nb_open(int fd, int flags, nb_vol **out);
 int nb_close(nb_vol *v);
+/* Zero once the device is gone, for instance unplugged. Causes no disk
+ * activity, so a sleeping drive stays asleep. */
+int nb_alive(nb_vol *v);
 int nb_volume_info(nb_vol *v, nb_info *info);
 
 /* Bracket every group of changes. The volume carries the NTFS dirty flag in

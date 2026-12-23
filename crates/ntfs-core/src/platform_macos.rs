@@ -111,7 +111,7 @@ pub fn open_drive(id: &str, mode: OpenMode) -> Result<Box<dyn Volume>> {
     let owned = id.to_owned();
     // Ejected in Finder means "I am about to unplug it": power it down too.
     let ejected = move || drop(eject(&owned));
-    match opened.and_then(|v| show_in_finder(v, device.into(), ejected)) {
+    match opened.and_then(|v| show_in_finder(v, ejected)) {
         Ok(v) => Ok(v),
         Err(e) => {
             if mounted {
