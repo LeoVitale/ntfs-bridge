@@ -6,7 +6,7 @@
 //!   disk_check verify <drive> <tag>   checks /<tag> written elsewhere
 //!   disk_check finder <drive> <tag>   macOS: works on it through Finder, then
 //!                                     ejects it there and leaves /<tag>
-//!   disk_check unplug <drive> <tag>   macOS: detaches it in the middle of a
+//!   disk_check unplug <drive> <tag>   macOS: the disk image dies in the middle of a
 //!                                     copy, as if someone pulled the cable
 
 use ntfs_core::*;
@@ -87,7 +87,7 @@ fn finder(mut v: Box<dyn Volume>, id: &str, tag: &str) {
     assert!(!list_drives().unwrap().iter().any(|d| d.id == id), "still powered");
 }
 
-fn unplug(mut v: Box<dyn Volume>, id: &str) {
+fn unplug(mut v: Box<dyn Volume>) {
     let place = v.info().unwrap().location.expect("not mounted");
     let file = Path::new(&place).join("interrompido.bin");
     let copy = std::thread::spawn(move || {
@@ -99,9 +99,9 @@ fn unplug(mut v: Box<dyn Volume>, id: &str) {
         std::io::Result::Ok(())
     });
     std::thread::sleep(std::time::Duration::from_millis(300));
-    let whole = format!("/dev/{}", id.rsplit_once('s').map_or(id, |(d, _)| d));
-    let out = std::process::Command::new("hdiutil").args(["detach", "-force", &whole]).output();
-    println!("{out:?}");
+    // The process behind an attached image; without it the disk vanishes.
+    let killed = std::process::Command::new("pkill").args(["-9", "-f", "diskimages-helper"]).status();
+    println!("{killed:?}");
     let start = std::time::Instant::now();
     println!("the copy ended with {:?}", copy.join().unwrap().unwrap_err());
     while Path::new(&place).exists() {
@@ -129,7 +129,7 @@ fn main() {
     println!("{:?}", v.info().unwrap());
     match cmd {
         "finder" => return finder(v, id, tag),
-        "unplug" => return unplug(v, id),
+        "unplug" => return unplug(v),
         _ => {}
     }
     if cmd == "write" {
