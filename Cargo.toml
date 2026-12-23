@@ -1,3 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/ntfs-core"]
+members = ["crates/ntfs-core", "src-tauri"]
+
+[profile.release]
+strip = true
+lto = "thin"

@@ -81,6 +81,15 @@ jobs:
           diskutil mount "$id"
           ls "/Volumes/Viagem/mac/muitos" | wc -l | grep -qw 300
           hdiutil detach "${disk%s*}"
+          echo "--- Again as a normal user, with the device handed over by authopen"
+          sudo security authorizationdb write sys.openfile. allow
+          disk=$(sudo hdiutil attach -imagekey diskimage-class=CRawDiskImage disk.img | awk '/Windows_NTFS/ {print $1}')
+          ls -l "$disk"
+          sudo chown root:wheel "$disk" "/dev/r${disk#/dev/}"
+          sudo chmod 600 "$disk" "/dev/r${disk#/dev/}"
+          perl -e 'alarm 90; exec @ARGV' target/debug/examples/disk_check write "${disk#/dev/}" authopen
+          sudo hdiutil detach "${disk%s*}"
+          sudo chown "$USER" disk.img
           mv disk.img disk.vhd
       - uses: actions/upload-artifact@v7
         with: { name: disk-mac, path: disk.vhd, retention-days: 3 }
@@ -109,7 +118,7 @@ jobs:
           fsutil dirty query $drive
           chkdsk $drive
           if ($LASTEXITCODE) { throw "chkdsk found problems: $LASTEXITCODE" }
-          foreach ($tag in 'windows', 'mac') {
+          foreach ($tag in 'windows', 'mac', 'authopen') {
             target\debug\examples\disk_check.exe verify $drive $tag
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }

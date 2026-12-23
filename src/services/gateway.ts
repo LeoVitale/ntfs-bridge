@@ -1,0 +1,21 @@
+import type { Drive, Folder, OnConflict, Progress } from "../domain/types";
+
+export type PickKind = "files" | "folders" | "destination";
+export type OnProgress = (p: Progress) => void;
+
+/** Everything the interface needs from the outside world. */
+export interface Gateway {
+  listDrives(): Promise<Drive[]>;
+  openDrive(drive: string, forceWrite: boolean): Promise<void>;
+  listFolder(drive: string, path: string): Promise<Folder>;
+  createFolder(drive: string, path: string): Promise<void>;
+  moveEntry(drive: string, from: string, to: string): Promise<void>;
+  copyToDrive(drive: string, sources: string[], folder: string, onConflict: OnConflict, onProgress: OnProgress): Promise<void>;
+  copyToComputer(drive: string, sources: string[], folder: string, onConflict: OnConflict, onProgress: OnProgress): Promise<void>;
+  deleteEntries(drive: string, paths: string[], onProgress: OnProgress): Promise<void>;
+  cancelTransfer(): Promise<void>;
+  /** False when the system still has to confirm it in its own window. */
+  ejectDrive(drive: string): Promise<boolean>;
+  forgetDrive(drive: string): Promise<void>;
+  pick(what: PickKind): Promise<string[]>;
+}

@@ -1,0 +1,117 @@
+//! Open drives, and the single transfer that may be running.
+
+use ntfs_core::{Control, Error, OpenMode, Progress, Result, Volume};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+type Shared = Arc<Mutex<Option<Box<dyn Volume>>>>;
+
+#[derive(Default)]
+pub struct Sessions {
+    open: Mutex<HashMap<String, Shared>>,
+    busy: AtomicBool,
+    cancel: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Sessions {
+    pub fn open(&self, id: &str, mode: OpenMode) -> Result<()> {
+        // A drive already open for reading is released before a forced open.
+        if mode == OpenMode::ForceWrite {
+            self.close(id)?;
+        }
+        let slot = lock(&self.open).entry(id.to_owned()).or_default().clone();
+        let mut slot = lock(&slot);
+        if slot.is_none() {
+            match ntfs_core::open_drive(id, mode) {
+                Ok(v) => *slot = Some(v),
+                Err(e) => {
+                    lock(&self.open).remove(id);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn with<T>(&self, id: &str, f: impl FnOnce(&mut dyn Volume) -> Result<T>) -> Result<T> {
+        let slot = lock(&self.open).get(id).cloned();
+        let slot = slot.ok_or_else(|| Error::new("not_open", id))?;
+        let mut slot = lock(&slot);
+        let volume = slot.as_mut().ok_or_else(|| Error::new("not_open", id))?;
+        f(volume.as_mut())
+    }
+
+    pub fn close(&self, id: &str) -> Result<()> {
+        let slot = lock(&self.open).remove(id);
+        match slot.and_then(|s| lock(&s).take()) {
+            Some(v) => v.close(),
+            None => Ok(()),
+        }
+    }
+
+    pub fn close_all(&self) {
+        let ids: Vec<String> = lock(&self.open).keys().cloned().collect();
+        for id in ids {
+            let _ = self.close(&id);
+            ntfs_core::hand_back(&id);
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Runs one transfer. A second one is refused rather than queued.
+    pub fn transfer<T>(
+        &self,
+        id: &str,
+        report: impl Fn(&Progress),
+        f: impl FnOnce(&mut dyn Volume, &dyn Control) -> Result<T>,
+    ) -> Result<T> {
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return Err(Error::new("transfer_running", ""));
+        }
+        struct Release<'a>(&'a AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _release = Release(&self.busy);
+        self.cancel.store(false, Ordering::SeqCst);
+        let ctl = Reporter { cancel: &self.cancel, report, last: Mutex::new(None) };
+        self.with(id, |v| f(v, &ctl))
+    }
+}
+
+/// Forwards progress at most every 50 ms: the interface cannot show more.
+struct Reporter<'a, F> {
+    cancel: &'a AtomicBool,
+    report: F,
+    last: Mutex<Option<Instant>>,
+}
+
+impl<F: Fn(&Progress)> Control for Reporter<'_, F> {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    fn progress(&self, p: &Progress) {
+        let mut last = lock(&self.last);
+        let done = p.files_done == p.files_total;
+        if done || last.is_none_or(|t| t.elapsed() > Duration::from_millis(50)) {
+            *last = Some(Instant::now());
+            (self.report)(p);
+        }
+    }
+}

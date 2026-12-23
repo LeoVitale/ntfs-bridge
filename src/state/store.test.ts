@@ -1,0 +1,150 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { FakeGateway, failure } from "../services/fake";
+import { createAppStore, type Store } from "./store";
+
+let gateway: FakeGateway;
+let store: Store;
+const state = () => store.getState();
+
+beforeEach(async () => {
+  gateway = new FakeGateway().add("/Docs", "dir").add("/Docs/a.txt").add("/b.txt");
+  store = createAppStore(gateway);
+  await state().refreshDrives();
+  await state().openDrive("d1");
+});
+
+describe("drive lifecycle", () => {
+  it("explains why a drive did not open and can retry", async () => {
+    gateway.failNext = failure("bitlocker");
+    await state().openDrive("d1");
+    expect(state().info).toBeNull();
+    expect(state().openError).toContain("BitLocker");
+    await state().openDrive("d1");
+    expect(state().openError).toBeNull();
+    expect(state().entries).toHaveLength(2);
+  });
+
+  it("closes a drive that was pulled out", async () => {
+    gateway.drives = [];
+    await state().refreshDrives();
+    expect(state().driveId).toBeNull();
+    expect(state().notice?.text).toContain("desconectado");
+    expect(gateway.calls).toContain("forget d1");
+  });
+
+  it("notices a disconnect in the middle of a copy", async () => {
+    gateway.failNext = failure("disconnected");
+    await state().copyToDrive(["/pc/x"]);
+    expect(state().driveId).toBeNull();
+    expect(state().transfer).toBeNull();
+  });
+
+  it("does not eject during a copy", async () => {
+    gateway.hold = true;
+    const copy = state().copyToDrive(["/pc/x"]);
+    await state().eject("d1");
+    expect(gateway.calls).not.toContain("eject d1");
+    gateway.finish();
+    await copy;
+    await state().eject("d1");
+    expect(state().driveId).toBeNull();
+    expect(state().notice?.text).toContain("desconectar o cabo");
+  });
+
+  it("does not promise a safe unplug while Windows still has to confirm", async () => {
+    gateway.ejectDrive = async () => false;
+    await state().eject("d1");
+    expect(state().notice?.text).toContain("janela do Windows");
+  });
+
+  it("ignores the answer of a folder that was already left", async () => {
+    let release = () => {};
+    const slow = gateway.listFolder.bind(gateway);
+    gateway.listFolder = async (d, p) => {
+      if (p === "/Docs") await new Promise<void>((r) => (release = r));
+      return slow(d, p);
+    };
+    const late = state().openFolder("/Docs");
+    await state().openFolder("/");
+    release();
+    await late;
+    expect(state().path).toBe("/");
+  });
+});
+
+describe("copying", () => {
+  it("reports progress and refreshes the list", async () => {
+    gateway.hold = true;
+    const copy = state().copyToDrive(["/pc/novo.txt"]);
+    expect(state().transfer?.progress?.bytesDone).toBe(50);
+    gateway.finish();
+    await copy;
+    expect(state().transfer).toBeNull();
+    expect(state().entries.map((e) => e.name)).toContain("novo.txt");
+  });
+
+  it("asks on conflict and continues with the answer", async () => {
+    await state().copyToDrive(["/pc/b.txt", "/pc/c.txt"]);
+    expect(state().conflict?.names).toEqual(["b.txt"]);
+    await state().answerConflict("keepBoth");
+    expect(gateway.calls).toContain("copyToDrive / keepBoth");
+    expect(state().conflict).toBeNull();
+  });
+
+  it("does nothing if the conflict is dismissed", async () => {
+    await state().copyToDrive(["/pc/b.txt"]);
+    const before = gateway.calls.length;
+    await state().answerConflict(null);
+    expect(gateway.calls).toHaveLength(before);
+  });
+
+  it("can be cancelled", async () => {
+    gateway.hold = true;
+    const copy = state().copyToDrive(["/pc/novo.txt"]);
+    await state().cancelTransfer();
+    await copy;
+    expect(state().notice).toMatchObject({ tone: "ok", text: "Cópia cancelada" });
+    expect(state().entries).toHaveLength(2);
+  });
+
+  it("refuses to write on a read-only drive until forced", async () => {
+    gateway.readOnlyReason = "unclean";
+    await state().openDrive("d1");
+    await state().copyToDrive(["/pc/x"]);
+    expect(gateway.calls.some((c) => c.startsWith("copyToDrive"))).toBe(false);
+    await state().openDrive("d1", true);
+    await state().copyToDrive(["/pc/x"]);
+    expect(gateway.calls).toContain("copyToDrive / ask");
+  });
+
+  it("copies the selection to the chosen folder", async () => {
+    gateway.picks = ["/pc/saida"];
+    state().select(["b.txt"]);
+    await state().copySelectionToComputer();
+    expect(gateway.calls).toContain("copyToComputer /b.txt /pc/saida ask");
+  });
+});
+
+describe("changing items", () => {
+  it("creates, renames and selects the result", async () => {
+    expect(await state().createFolder("Nova")).toBeNull();
+    expect([...state().selected]).toEqual(["Nova"]);
+    expect(await state().rename("Nova", "Velha")).toBeNull();
+    expect([...state().selected]).toEqual(["Velha"]);
+  });
+
+  it("returns the reason when the drive refuses", async () => {
+    gateway.failNext = failure("no_space");
+    expect(await state().createFolder("Nova")).toContain("espaço");
+  });
+
+  it("deletes only the selection, inside the current folder", async () => {
+    await state().openFolder("/Docs");
+    state().select(["a.txt"]);
+    await state().deleteSelection();
+    expect(gateway.calls).toContain("delete /Docs/a.txt");
+    expect(state().entries).toHaveLength(0);
+    await state().goUp();
+    expect([...state().selected]).toEqual(["Docs"]);
+  });
+});

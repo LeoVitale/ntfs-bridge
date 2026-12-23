@@ -1,0 +1,95 @@
+# The whole app: interface tests, end-to-end run, and installers.
+name: App
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  interface:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  end-to-end:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev webkit2gtk-driver xvfb ntfs-3g
+      - run: npm ci
+      - run: cargo install tauri-driver --version '^2' --locked
+      - run: npx tauri build --debug --no-bundle
+      - run: cargo clippy -p ntfs-bridge -- -D warnings
+      - run: xvfb-run -a -s "-screen 0 1280x860x24" npm run e2e
+        env: { E2E_SCREENSHOTS: screenshots }
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: screenshots, path: screenshots, retention-days: 7 }
+
+  installers:
+    needs: interface
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            args: --target universal-apple-darwin --bundles app,dmg
+            files: target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          - os: windows-latest
+            args: --bundles nsis
+            files: target/release/bundle/nsis/*.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - if: runner.os == 'macOS'
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci
+      - run: npx tauri build ${{ matrix.args }}
+      - name: The packaged app starts and stays open
+        if: runner.os == 'macOS'
+        run: |
+          app="target/universal-apple-darwin/release/bundle/macos/NTFS Bridge.app"
+          codesign --verify --deep --strict "$app"
+          lipo -info "$app/Contents/MacOS/ntfs-bridge"
+          /usr/libexec/PlistBuddy -c "Print :NSRemovableVolumesUsageDescription" "$app/Contents/Info.plist"
+          "$app/Contents/MacOS/ntfs-bridge" & pid=$!
+          sleep 12; kill -0 $pid; kill $pid
+      - name: The installed app starts and stays open
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem target\release\bundle\nsis\*.exe | Select-Object -First 1
+          Start-Process $setup.FullName -ArgumentList '/S' -Wait
+          $exe = "$env:LOCALAPPDATA\NTFS Bridge\ntfs-bridge.exe"
+          $app = Start-Process $exe -PassThru
+          Start-Sleep 12
+          if ($app.HasExited) { throw "exited with $($app.ExitCode)" }
+          Stop-Process $app
+      - uses: actions/upload-artifact@v7
+        with:
+          name: NTFS-Bridge-${{ runner.os }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
