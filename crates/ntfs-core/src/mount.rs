@@ -157,8 +157,10 @@ impl Drop for MountedVolume {
 fn mount(port: u16, path: &Path, read_only: bool) -> Result<()> {
     // hard: a slow drive must not turn into a failed write. deadtimeout: if
     // the app dies, the disk goes away by itself instead of hanging Finder.
+    // nonegnamecache: macOS 26 refuses to add an attribute (a Finder tag) to a
+    // file whose "._" companion it remembers as missing.
     let options = format!(
-        "vers=3,tcp,port={port},mountport={port},hard,intr,deadtimeout=30,locallocks,nosuid,\
+        "vers=3,tcp,port={port},mountport={port},hard,intr,deadtimeout=30,locallocks,nonegnamecache,nosuid,\
          rsize={io},wsize={io},readahead=8,{mode}",
         io = crate::nfs::MAX_IO,
         mode = if read_only { "ro" } else { "rw" },

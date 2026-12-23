@@ -49,6 +49,7 @@ ls -la "$drive/Finder"
 STEP
 
 step "Tags and other extended attributes" <<'STEP'
+ls -l@ "$drive/cp/muitos" >/dev/null # remembers that there are none
 xattr -w com.example.nota "olá" "$drive/cp/muitos/arquivo 1.txt"
 [ "$(xattr -p com.example.nota "$drive/cp/muitos/arquivo 1.txt")" = "olá" ]
 STEP
