@@ -1,0 +1,20 @@
+name: Probe
+on: { push: { branches: [probe], paths: [".github/workflows/probe.yml"] } }
+jobs:
+  probe:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p ntfs-core --example disk_check
+      - run: |
+          gunzip -c crates/ntfs-core/tests/fixtures/ntfs-64m.img.gz > disk.img
+          disk=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage disk.img | awk '{print $1}' | head -1)
+          id=${disk#/dev/}
+          sudo chown "$USER" "/dev/$id" "/dev/r$id"
+          for o in "" ",negnamecache" ",nordirplus" ",rdirplus" ",noac" ",actimeo=0" ",nonamedattr" ",noopaque_auth" ",nfc"; do
+            echo "=== opts $o"; NFS_OPTS="$o" target/debug/examples/disk_check finder "$id" finder 2>&1 | grep "RESULT\|===\|mount failed\|not mounted" || true
+          done
+          echo "=== noplus"; NOPLUS=1 target/debug/examples/disk_check finder "$id" finder 2>&1 | grep "RESULT\|mount failed\|not mounted" || true
+          man mount_nfs | col -b | sed -n '/^OPTIONS/,/^COMPAT/p' | head -400

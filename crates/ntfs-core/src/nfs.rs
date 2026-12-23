@@ -685,6 +685,7 @@ impl Shared {
                     Ok(())
                 })
             }
+            17 if std::env::var_os("NOPLUS").is_some() => Err(Fail(status::NOTSUPP)),
             16 => {
                 let (cookie, _verifier, count) = (input.u64()?, input.u64()?, input.u32()?);
                 self.node_of(handle)

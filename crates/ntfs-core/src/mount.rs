@@ -171,6 +171,7 @@ fn mount(port: u16, path: &Path, read_only: bool) -> Result<()> {
         io = crate::nfs::MAX_IO,
         mode = if read_only { "ro" } else { "rw" },
     );
+    let options = std::env::var("NFS_OPTS").map(|o| options.clone() + &o).unwrap_or(options);
     run(Command::new("/sbin/mount_nfs").args(["-o", &options, "127.0.0.1:/"]).arg(path))
 }
 
