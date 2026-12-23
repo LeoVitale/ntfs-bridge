@@ -8,6 +8,8 @@
 //!                                     ejects it there and leaves /<tag>
 //!   disk_check unplug <drive> <tag>   macOS: the disk image dies in the middle of a
 //!                                     copy, as if someone pulled the cable
+//!   disk_check stall <drive> <tag>    macOS: the disk stops answering for most of a
+//!                                     minute while Finder copies onto it
 
 use ntfs_core::*;
 use std::fs;
@@ -113,6 +115,46 @@ fn unplug(mut v: Box<dyn Volume>) {
     v.close().unwrap();
 }
 
+fn stall(mut v: Box<dyn Volume>) {
+    let run = |program: &str, args: &[&str]| {
+        std::process::Command::new(program).args(args).status().unwrap().success()
+    };
+    let place = v.info().unwrap().location.expect("not mounted");
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("grande.bin");
+    fs::write(&source, data(1_200_000_000)).unwrap();
+    for i in 0..60 {
+        fs::write(local.path().join(format!("pequeno {i}.bin")), data(10_000 + i)).unwrap();
+    }
+    let copy = std::thread::spawn({
+        let (from, to) = (local.path().display().to_string(), place.clone());
+        move || {
+            let script = format!(
+                "with timeout of 300 seconds\ntell application \"Finder\" to duplicate \
+                 (every item of folder (POSIX file \"{from}\" as alias)) to (POSIX file \"{to}\" as alias)\n\
+                 end timeout"
+            );
+            std::process::Command::new("osascript").args(["-e", &script]).status().unwrap().success()
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    // The processes behind an attached image, which then answers nothing.
+    let signal = |s: &str| run("sudo", &["pkill", s, "-f", "diskimages"]);
+    println!("stopped: {}", signal("-STOP"));
+    std::thread::sleep(std::time::Duration::from_secs(55));
+    let finished = copy.is_finished();
+    println!("continued: {}", signal("-CONT"));
+    assert!(!finished, "the copy did not notice");
+    assert!(copy.join().unwrap(), "Finder gave up");
+    for entry in fs::read_dir(local.path()).unwrap() {
+        let from = entry.unwrap().path();
+        let to = Path::new(&place).join(from.file_name().unwrap());
+        assert!(run("cmp", &[from.to_str().unwrap(), to.to_str().unwrap()]));
+    }
+    v.detach().unwrap();
+    v.close().unwrap();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -129,6 +171,7 @@ fn main() {
     println!("{:?}", v.info().unwrap());
     match cmd {
         "finder" => return finder(v, id, tag),
+        "stall" => return stall(v),
         "unplug" => return unplug(v),
         _ => {}
     }

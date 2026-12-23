@@ -8,9 +8,10 @@
 use crate::{Error, Kind, Node, RawVolume, Ref, Result, Ticks, VolumeInfo};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,6 +24,16 @@ const MAX_REPLY_LISTING: usize = 256 * 1024;
 /// flushed at least this often during a long copy.
 const QUIET: Duration = Duration::from_secs(1);
 const FLUSH_EVERY: Duration = Duration::from_secs(5);
+
+/// macOS declares a server that says nothing for 12 seconds "interrupted", and
+/// soon after takes the disk away in the middle of a copy. So when a drive
+/// stops for a while, somebody is told to try again later this often.
+const PATIENCE: Duration = Duration::from_secs(4);
+/// How long the result of a request answered with "later" is kept. macOS asks
+/// again after at most 30 seconds.
+const KEEP_LATE: Duration = Duration::from_secs(45);
+/// Requests waiting for the drive. The connection is not read beyond this.
+const MAX_WAITING: usize = 256;
 
 const NFS: u32 = 100_003;
 const MOUNT: u32 = 100_005;
@@ -47,6 +58,7 @@ mod status {
     pub const BADHANDLE: u32 = 10001;
     pub const NOTSUPP: u32 = 10004;
     pub const TOOSMALL: u32 = 10005;
+    pub const LATER: u32 = 10008;
 }
 
 /// A status other than OK.
@@ -68,6 +80,15 @@ impl From<Error> for Fail {
             "disconnected" => status::NXIO,
             _ => status::IO,
         })
+    }
+}
+
+/// None while someone else has it.
+fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
     }
 }
 
@@ -244,8 +265,38 @@ struct State {
     replies: VecDeque<((u32, u32), Vec<u8>)>,
 }
 
+type Peer = Arc<Mutex<TcpStream>>;
+
+struct Job {
+    call: Call,
+    record: Vec<u8>,
+    peer: Peer,
+}
+
+struct Running {
+    call: Call,
+    peer: Peer,
+    since: Instant,
+    /// Already told to come back later.
+    put_off: bool,
+}
+
+struct Work {
+    waiting: VecDeque<Job>,
+    running: Option<Running>,
+    /// Outcomes of changes whose sender was put off while they ran, by
+    /// procedure and arguments: doing them twice would fail or do harm.
+    late: Vec<(Instant, Vec<u8>, Vec<u8>)>,
+    /// When anyone last got a reply, or work last arrived at an idle server.
+    last_sign: Instant,
+}
+
 struct Shared {
     state: Mutex<State>,
+    /// What `info` says while the drive keeps `state` busy.
+    last_info: Mutex<VolumeInfo>,
+    work: Mutex<Work>,
+    work_changed: Condvar,
     token: [u8; 16],
     uid: u32,
     gid: u32,
@@ -264,7 +315,8 @@ impl Server {
     /// Files appear as belonging to the user running this.
     pub fn start(mut vol: RawVolume) -> Result<Self> {
         use crate::Volume;
-        let read_only = vol.info()?.read_only;
+        let info = vol.info()?;
+        let read_only = info.read_only;
         let mut token = [0; 16];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut token)?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -281,6 +333,14 @@ impl Server {
                 exclusive: VecDeque::new(),
                 replies: VecDeque::new(),
             }),
+            last_info: Mutex::new(info),
+            work: Mutex::new(Work {
+                waiting: VecDeque::new(),
+                running: None,
+                late: Vec::new(),
+                last_sign: Instant::now(),
+            }),
+            work_changed: Condvar::new(),
             token,
             uid: unsafe { libc::getuid() },
             gid: unsafe { libc::getgid() },
@@ -288,10 +348,13 @@ impl Server {
             stopping: AtomicBool::new(false),
             connections: Mutex::new(Vec::new()),
         });
-        let (a, b) = (shared.clone(), shared.clone());
+        let (a, b, c, d) = (shared.clone(), shared.clone(), shared.clone(), shared.clone());
+        let thread = |name: &str| std::thread::Builder::new().name(name.into());
         let threads = vec![
-            std::thread::Builder::new().name("nfs-accept".into()).spawn(move || accept(a, listener))?,
-            std::thread::Builder::new().name("nfs-flush".into()).spawn(move || flush_loop(b))?,
+            thread("nfs-accept").spawn(move || accept(a, listener))?,
+            thread("nfs-flush").spawn(move || flush_loop(b))?,
+            thread("nfs-work").spawn(move || c.work_loop())?,
+            thread("nfs-patience").spawn(move || d.patience_loop())?,
         ];
         Ok(Self { port, shared, threads })
     }
@@ -307,15 +370,26 @@ impl Server {
 
     /// False once a read or write found the drive gone.
     pub fn is_connected(&self) -> bool {
-        lock(&self.shared.state).vol.as_mut().is_some_and(|v| v.is_connected())
+        // Busy says nothing about being gone.
+        try_lock(&self.shared.state)
+            .is_none_or(|mut s| s.vol.as_mut().is_some_and(|v| v.is_connected()))
     }
 
     pub fn info(&self) -> Result<VolumeInfo> {
         use crate::Volume;
-        match &mut lock(&self.shared.state).vol {
-            Some(v) => v.info(),
-            None => Err(Error::new("disconnected", "server stopped")),
+        if let Some(mut state) = try_lock(&self.shared.state) {
+            let Some(vol) = &mut state.vol else {
+                return Err(Error::new("disconnected", "server stopped"));
+            };
+            *lock(&self.shared.last_info) = vol.info()?;
         }
+        Ok(lock(&self.shared.last_info).clone())
+    }
+
+    /// The drive stops answering for as long as the result is kept.
+    #[doc(hidden)]
+    pub fn stall(&self) -> impl Sized + '_ {
+        lock(&self.shared.state)
     }
 
     /// Finishes pending changes and closes the volume. Unmount first. Safe to
@@ -346,6 +420,8 @@ impl Server {
             for c in lock(&self.shared.connections).drain(..) {
                 let _ = c.shutdown(Shutdown::Both);
             }
+            drop(lock(&self.shared.work));
+            self.shared.work_changed.notify_all();
             // Wakes the thread waiting in accept().
             let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
         }
@@ -391,11 +467,11 @@ fn flush_loop(shared: Arc<Shared>) {
     }
 }
 
-/// One connection: length-prefixed records in, records out, in order.
+/// One connection: length-prefixed records in, replies out as they are ready.
 fn serve(shared: &Shared, mut stream: &TcpStream) -> std::io::Result<()> {
-    let mut record = Vec::new();
+    let peer = Arc::new(Mutex::new(stream.try_clone()?));
     loop {
-        record.clear();
+        let mut record = Vec::new();
         loop {
             let mut head = [0; 4];
             stream.read_exact(&mut head)?;
@@ -411,25 +487,36 @@ fn serve(shared: &Shared, mut stream: &TcpStream) -> std::io::Result<()> {
                 break;
             }
         }
-        let Some(reply) = shared.call(&record) else {
+        let Some(call) = Call::read(&record) else {
             return Err(std::io::ErrorKind::InvalidData.into());
         };
-        let mut framed = Vec::with_capacity(reply.len() + 4);
-        framed.extend_from_slice(&(reply.len() as u32 | 1 << 31).to_be_bytes());
-        framed.extend_from_slice(&reply);
-        stream.write_all(&framed)?;
+        shared.enqueue(Job { call, record, peer: peer.clone() });
     }
 }
 
-fn accepted(xid: u32, code: u32) -> Output {
-    let mut out = Output::default();
-    out.u32(xid).u32(1).u32(0).u32(0).u32(0).u32(code);
-    out
+/// A broken connection shows in the thread that reads from it.
+fn send(peer: &Peer, reply: &[u8]) {
+    let mut framed = Vec::with_capacity(reply.len() + 4);
+    framed.extend_from_slice(&(reply.len() as u32 | 1 << 31).to_be_bytes());
+    framed.extend_from_slice(reply);
+    let _ = lock(peer).write_all(&framed);
 }
 
-impl Shared {
+/// The header of a request.
+#[derive(Clone, Copy)]
+struct Call {
+    xid: u32,
+    program: u32,
+    version: u32,
+    proc: u32,
+    uid: u32,
+    /// Where the arguments start.
+    args: usize,
+}
+
+impl Call {
     /// None if it is not a call at all.
-    fn call(&self, record: &[u8]) -> Option<Vec<u8>> {
+    fn read(record: &[u8]) -> Option<Self> {
         let mut input = Input(record);
         let mut header = || {
             let xid = input.u32()?;
@@ -443,36 +530,161 @@ impl Shared {
             input.u32()?;
             input.opaque()?;
             let uid = if flavor == 1 { caller(credential)? } else { u32::MAX };
-            Ok((xid, program, version, proc, uid))
+            Ok(Self { xid, program, version, proc, uid, args: record.len() - input.0.len() })
         };
-        let (xid, program, version, proc, uid) = header().ok()?;
+        header().ok()
+    }
+
+    fn is_nfs(&self) -> bool {
+        self.program == NFS && self.version == 3 && (1..=21).contains(&self.proc)
+    }
+
+    /// Changes that must not run twice.
+    fn once(&self) -> bool {
+        self.is_nfs() && matches!(self.proc, 2 | 8 | 9 | 12 | 13 | 14)
+    }
+
+    fn failure(&self, code: u32) -> Vec<u8> {
+        // Every optional attribute that follows a failure: none.
+        let empty = match self.proc {
+            1 => 0,
+            3..=6 | 16..=20 => 1,
+            14 => 4,
+            15 => 3,
+            _ => 2,
+        };
+        let mut out = accepted(self.xid, 0);
+        out.u32(code);
+        for _ in 0..empty {
+            out.u32(0);
+        }
+        out.0
+    }
+}
+
+fn accepted(xid: u32, code: u32) -> Output {
+    let mut out = Output::default();
+    out.u32(xid).u32(1).u32(0).u32(0).u32(0).u32(code);
+    out
+}
+
+impl Shared {
+    fn enqueue(&self, job: Job) {
+        let mut work = lock(&self.work);
+        while work.waiting.len() >= MAX_WAITING && !self.stopping.load(SeqCst) {
+            work = self.work_changed.wait(work).unwrap_or_else(|p| p.into_inner());
+        }
+        if work.waiting.is_empty() && work.running.is_none() {
+            work.last_sign = Instant::now();
+        }
+        work.waiting.push_back(job);
+        self.work_changed.notify_all();
+    }
+
+    /// Runs the requests one after the other, as the volume needs.
+    fn work_loop(&self) {
+        loop {
+            let mut work = lock(&self.work);
+            let job = loop {
+                if self.stopping.load(SeqCst) {
+                    return;
+                }
+                if let Some(job) = work.waiting.pop_front() {
+                    break job;
+                }
+                work = self.work_changed.wait(work).unwrap_or_else(|p| p.into_inner());
+            };
+            let call = job.call;
+            let what = || [&[call.proc as u8], &job.record[call.args..]].concat();
+            work.late.retain(|l| l.0.elapsed() < KEEP_LATE);
+            let known = match work.late.is_empty() || !call.once() {
+                true => None,
+                false => work.late.iter().position(|l| l.1 == what()).map(|i| work.late.remove(i).2),
+            };
+            let since = Instant::now();
+            work.running = Some(Running { call, peer: job.peer, since, put_off: false });
+            self.work_changed.notify_all();
+            drop(work);
+
+            let reply = known.map(|mut r| {
+                r[..4].copy_from_slice(&call.xid.to_be_bytes());
+                r
+            });
+            let reply = reply.unwrap_or_else(|| {
+                // Without an answer macOS would wait and then drop the disk.
+                catch_unwind(AssertUnwindSafe(|| self.call(&call, &job.record)))
+                    .unwrap_or_else(|_| call.failure(status::IO))
+            });
+            if since.elapsed() >= PATIENCE {
+                eprintln!("request {} took {:?}", call.proc, since.elapsed());
+            }
+            let mut work = lock(&self.work);
+            let Some(running) = work.running.take() else { continue };
+            if !running.put_off {
+                work.last_sign = Instant::now();
+                drop(work);
+                send(&running.peer, &reply);
+            } else if call.once() {
+                work.late.push((Instant::now(), what(), reply));
+            }
+        }
+    }
+
+    /// Keeps up the conversation while the drive does not answer.
+    fn patience_loop(&self) {
+        while !self.stopping.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(250));
+            let mut work = lock(&self.work);
+            if work.last_sign.elapsed() < PATIENCE {
+                continue;
+            }
+            let running = work.running.as_mut().filter(|r| {
+                !r.put_off && r.call.is_nfs() && r.since.elapsed() >= PATIENCE
+            });
+            let (peer, reply) = if let Some(r) = running {
+                r.put_off = true;
+                (r.peer.clone(), r.call.failure(status::LATER))
+            } else if let Some(i) = work.waiting.iter().position(|j| j.call.is_nfs()) {
+                let Some(job) = work.waiting.remove(i) else { continue };
+                (job.peer, job.call.failure(status::LATER))
+            } else {
+                continue;
+            };
+            work.last_sign = Instant::now();
+            self.work_changed.notify_all();
+            drop(work);
+            send(&peer, &reply);
+        }
+    }
+
+    fn call(&self, call: &Call, record: &[u8]) -> Vec<u8> {
+        let Call { xid, program, version, proc, uid, args } = *call;
+        let mut input = Input(&record[args..]);
         if program != NFS && program != MOUNT {
-            return Some(accepted(xid, 1).0);
+            return accepted(xid, 1).0;
         }
         if version != 3 {
-            return Some(accepted(xid, 2).u32(3).u32(3).0.clone());
+            return accepted(xid, 2).u32(3).u32(3).0.clone();
         }
         let mut out = accepted(xid, 0);
         if program == MOUNT {
-            return Some(match self.mount(proc, &mut out) {
+            return match self.mount(proc, &mut out) {
                 true => out.0,
                 false => accepted(xid, 3).0,
-            });
+            };
         }
         if proc == 0 {
-            return Some(out.0);
+            return out.0;
         }
         if proc > 21 {
-            return Some(accepted(xid, 3).0);
+            return accepted(xid, 3).0;
         }
         let mut state = lock(&self.state);
-        let once = matches!(proc, 2 | 8 | 9 | 12 | 13 | 14);
-        if once {
+        if call.once() {
             if let Some((_, reply)) = state.replies.iter().find(|r| r.0 == (xid, proc)) {
-                return Some(reply.clone());
+                return reply.clone();
             }
         }
-        let start = out.0.len();
         out.u32(status::OK);
         let trusted = uid == self.uid || uid == 0;
         let result = if !trusted && !matches!(proc, 1 | 18..=20) {
@@ -481,31 +693,17 @@ impl Shared {
             self.nfs(&mut state, proc, &mut input, &mut out)
         };
         match result {
-            Err(Garbage) => return Some(accepted(xid, 4).0),
+            Err(Garbage) => return accepted(xid, 4).0,
             Ok(Ok(())) => {}
-            Ok(Err(Fail(code))) => {
-                out.0.truncate(start);
-                // Every optional attribute that follows a failure: none.
-                let empty = match proc {
-                    1 => 0,
-                    3..=6 | 16..=20 => 1,
-                    14 => 4,
-                    15 => 3,
-                    _ => 2,
-                };
-                out.u32(code);
-                for _ in 0..empty {
-                    out.u32(0);
-                }
-            }
+            Ok(Err(Fail(code))) => out.0 = call.failure(code),
         }
-        if once {
+        if call.once() {
             state.replies.push_back(((xid, proc), out.0.clone()));
             if state.replies.len() > 128 {
                 state.replies.pop_front();
             }
         }
-        Some(out.0)
+        out.0
     }
 
     fn mount(&self, proc: u32, out: &mut Output) -> bool {

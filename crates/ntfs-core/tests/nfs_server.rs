@@ -523,3 +523,35 @@ fn random_edits() {
         fx.verify();
     }
 }
+
+/// macOS takes the disk away from a server that says nothing for too long.
+#[test]
+fn a_drive_that_stops_for_a_while_loses_nothing() {
+    const LATER: u32 = 10008;
+    let fx = Fixture::new();
+    let (s, mut c, root) = serve(&fx);
+    let f = c.create(&root, "a.bin").unwrap();
+    let data = pattern(200_000, 3);
+    let stalled = s.stall();
+    // Someone who only asks is told to come back, and so is the next one.
+    for _ in 0..2 {
+        let start = std::time::Instant::now();
+        assert_eq!(c.write(&f, 0, &data).unwrap_err(), LATER);
+        assert!(start.elapsed() < Duration::from_secs(8));
+    }
+    assert_eq!(s.info().unwrap().label, "Viagem");
+    assert!(s.is_connected());
+    drop(stalled);
+    c.write(&f, 0, &data).unwrap();
+    assert!(c.read_all(&f) == data);
+
+    // A change put off while it was running happens once, and the second
+    // request gets its result.
+    let stalled = s.stall();
+    assert_eq!(c.remove(&root, "a.bin", false).unwrap_err(), LATER);
+    drop(stalled);
+    c.remove(&root, "a.bin", false).unwrap();
+    assert_eq!(c.remove(&root, "a.bin", false).unwrap_err(), NOENT);
+    s.stop().unwrap();
+    fx.verify();
+}
