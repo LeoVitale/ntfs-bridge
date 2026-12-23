@@ -1,0 +1,115 @@
+# The NTFS engine on its own: unit and integration tests on every system, then
+# one disk passed Windows -> macOS -> Windows, checked by Microsoft's chkdsk.
+name: Engine
+
+on:
+  push:
+    paths: ["crates/**", "Cargo.*", ".github/workflows/engine.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y ntfs-3g
+          echo REQUIRE_NTFSPROGS=1 >> "$GITHUB_ENV"
+      - run: cargo clippy -p ntfs-core --all-targets -- -D warnings
+      - run: cargo test -p ntfs-core
+
+  windows-creates-disk:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p ntfs-core --example disk_check
+      - name: Format a disk with Windows and write to it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @"
+          create vdisk file="$PWD\disk.vhd" maximum=160 type=fixed
+          select vdisk file="$PWD\disk.vhd"
+          attach vdisk
+          create partition primary
+          format fs=ntfs label="Viagem" quick
+          assign letter=X
+          "@ | diskpart
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          target\debug\examples\disk_check.exe write X: windows
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Dismount-DiskImage -ImagePath "$PWD\disk.vhd"
+      - uses: actions/upload-artifact@v7
+        with: { name: disk-windows, path: disk.vhd, retention-days: 3 }
+
+  mac-reads-and-writes:
+    needs: windows-creates-disk
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p ntfs-core --example disk_check
+      - uses: actions/download-artifact@v8
+        with: { name: disk-windows }
+      - name: Attach as a real device and use it
+        run: |
+          set -euo pipefail
+          mv disk.vhd disk.img # a fixed VHD is a raw disk plus a footer
+          disk=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage disk.img | awk '/Windows_NTFS/ {print $1}')
+          id=${disk#/dev/}
+          diskutil info "$id"
+          sudo target/debug/examples/disk_check verify "$id" windows
+          sudo target/debug/examples/disk_check write "$id" mac
+          echo "--- macOS's own NTFS driver reads what we wrote"
+          diskutil mount "$id"
+          ls "/Volumes/Viagem/mac/muitos" | wc -l | grep -qw 300
+          hdiutil detach "${disk%s*}"
+          mv disk.img disk.vhd
+      - uses: actions/upload-artifact@v7
+        with: { name: disk-mac, path: disk.vhd, retention-days: 3 }
+
+  windows-checks-disk:
+    needs: mac-reads-and-writes
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p ntfs-core --example disk_check
+      - uses: actions/download-artifact@v8
+        with: { name: disk-mac }
+      - name: chkdsk, then read both sets of files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $image = Mount-DiskImage -ImagePath "$PWD\disk.vhd" -PassThru
+          $part = $image | Get-Disk | Get-Partition | Where-Object Size -gt 100MB
+          if ($part.DriveLetter -notmatch '[A-Z]') {
+            $part | Add-PartitionAccessPath -AssignDriveLetter
+            $part = $image | Get-Disk | Get-Partition | Where-Object Size -gt 100MB
+          }
+          $drive = "$($part.DriveLetter):"
+          fsutil dirty query $drive
+          chkdsk $drive
+          if ($LASTEXITCODE) { throw "chkdsk found problems: $LASTEXITCODE" }
+          foreach ($tag in 'windows', 'mac') {
+            target\debug\examples\disk_check.exe verify $drive $tag
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }

@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.gz binary
+*.png binary
+*.ico binary
+*.icns binary
+crates/ntfs-core/vendor/** linguist-vendored

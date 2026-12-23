@@ -1,0 +1,26 @@
+[package]
+name = "ntfs-core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+description = "Reads and writes NTFS volumes: native on Windows, ntfs-3g elsewhere"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+unicode-normalization = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+tempfile = "3"
+flate2 = "1"
