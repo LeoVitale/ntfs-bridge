@@ -117,9 +117,12 @@ pub fn open_drive(id: &str, _mode: OpenMode) -> Result<Box<dyn Volume>> {
 
 /// Opens the "Safely Remove Hardware" window: Windows decides what can be
 /// powered off and warns about programs still using the drive.
-pub fn eject(_id: &str) -> Result<()> {
+pub fn eject(_id: &str) -> Result<bool> {
     std::process::Command::new("rundll32.exe")
         .args(["shell32.dll,Control_RunDLL", "hotplug.dll"])
         .spawn()?;
-    Ok(())
+    Ok(false)
 }
+
+/// Nothing was taken from the system, so there is nothing to give back.
+pub fn hand_back(_id: &str) {}

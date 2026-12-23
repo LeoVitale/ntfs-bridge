@@ -100,13 +100,18 @@ pub fn open_drive(id: &str, mode: OpenMode) -> Result<Box<dyn Volume>> {
         return Err(Error::new("not_found", id));
     }
     // macOS mounts NTFS read-only by itself. It has to let go first.
-    diskutil(&["unmount", id])?;
+    let mounted = !text(&diskutil_plist(&["info", "-plist", id])?, "MountPoint").is_empty();
+    if mounted {
+        diskutil(&["unmount", id])?;
+    }
     let device = format!("/dev/r{id}");
     let opened = open_device(&device).and_then(|fd| RawVolume::open(fd, mode));
     match opened {
         Ok(v) => Ok(Box::new(v)),
         Err(e) => {
-            let _ = diskutil(&["mount", id]); // back to how it was
+            if mounted {
+                hand_back(id);
+            }
             Err(e)
         }
     }
@@ -177,11 +182,19 @@ fn receive_fd(socket: &UnixStream) -> Result<Option<OwnedFd>> {
     }
 }
 
-pub fn eject(id: &str) -> Result<()> {
+/// True when the drive can be unplugged right away.
+pub fn eject(id: &str) -> Result<bool> {
     if !valid_id(id) {
         return Err(Error::new("not_found", id));
     }
-    diskutil(&["eject", id]).map(|_| ())
+    diskutil(&["eject", id]).map(|_| true)
+}
+
+/// Lets macOS mount the drive again, so it returns to Finder.
+pub fn hand_back(id: &str) {
+    if valid_id(id) {
+        let _ = diskutil(&["mount", id]);
+    }
 }
 
 #[cfg(test)]

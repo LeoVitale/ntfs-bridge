@@ -25,7 +25,7 @@ mod platform;
 pub use error::{Error, Result};
 pub use native::NativeVolume;
 pub use ops::{delete, export, import, Control, Conflict, Progress};
-pub use platform::{eject, list_drives, open_drive};
+pub use platform::{eject, hand_back, list_drives, open_drive};
 #[cfg(unix)]
 pub use raw::RawVolume;
 pub use volume::{join, Drive, Entry, Kind, OpenMode, Volume, VolumeInfo};

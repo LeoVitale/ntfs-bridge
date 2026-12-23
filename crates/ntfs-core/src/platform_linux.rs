@@ -31,6 +31,9 @@ pub fn open_drive(id: &str, mode: OpenMode) -> Result<Box<dyn Volume>> {
     Ok(Box::new(RawVolume::open(f.into(), mode)?))
 }
 
-pub fn eject(_id: &str) -> Result<()> {
-    Ok(())
+pub fn eject(_id: &str) -> Result<bool> {
+    Ok(true)
 }
+
+/// Nothing was taken from the system, so there is nothing to give back.
+pub fn hand_back(_id: &str) {}
