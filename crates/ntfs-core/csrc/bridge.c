@@ -46,11 +46,21 @@ static int neg_errno(void)
 /* ------------------------------------------------------------------ */
 /* Block device layer: raw macOS devices only take whole sectors.      */
 
+/*
+ * Raw devices have no system cache, and the library reads the same folder
+ * indexes and file records over and over. Small reads go through this one.
+ * Every write passes here too, so it is never out of date.
+ */
+#define LINE_SIZE 16384
+#define LINES 2048
+
 struct bdev {
 	int fd;
 	s64 pos;
 	s64 align;
 	char *bounce;
+	char *lines;
+	s64 *tags; /* line number on the device plus one, 0 if unused */
 };
 
 #define BDEV(dev) ((struct bdev *)(dev)->d_private)
@@ -93,6 +103,58 @@ static int full_pwrite(int fd, const char *buf, s64 count, s64 off)
 	return 0;
 }
 
+/* Returns -1 unless the whole range could be served. */
+static int cached_pread(struct bdev *b, char *buf, s64 count, s64 off)
+{
+	while (count > 0) {
+		s64 line = off / LINE_SIZE;
+		s64 skip = off % LINE_SIZE;
+		s64 n = LINE_SIZE - skip;
+		char *data = b->lines + (line % LINES) * LINE_SIZE;
+		s64 *tag = &b->tags[line % LINES];
+
+		if (*tag != line + 1) {
+			*tag = 0;
+			/* fails at the very end of odd sized devices */
+			if (full_pread(b->fd, data, LINE_SIZE,
+				       line * LINE_SIZE) != LINE_SIZE)
+				return -1;
+			*tag = line + 1;
+		}
+		if (n > count)
+			n = count;
+		memcpy(buf, data + skip, n);
+		buf += n;
+		off += n;
+		count -= n;
+	}
+	return 0;
+}
+
+/* After a write; without data the range is forgotten instead. */
+static void cache_update(struct bdev *b, const char *buf, s64 count, s64 off)
+{
+	while (count > 0) {
+		s64 line = off / LINE_SIZE;
+		s64 skip = off % LINE_SIZE;
+		s64 n = LINE_SIZE - skip;
+
+		if (n > count)
+			n = count;
+		if (b->tags[line % LINES] == line + 1) {
+			if (buf)
+				memcpy(b->lines + (line % LINES) * LINE_SIZE +
+				       skip, buf, n);
+			else
+				b->tags[line % LINES] = 0;
+		}
+		if (buf)
+			buf += n;
+		off += n;
+		count -= n;
+	}
+}
+
 static s64 bdev_pread(struct ntfs_device *dev, void *buf, s64 count, s64 off)
 {
 	struct bdev *b = BDEV(dev);
@@ -102,6 +164,8 @@ static s64 bdev_pread(struct ntfs_device *dev, void *buf, s64 count, s64 off)
 		errno = EINVAL;
 		return -1;
 	}
+	if (count <= 4 * LINE_SIZE && !cached_pread(b, buf, count, off))
+		return count;
 	while (done < count) {
 		s64 at = off + done;
 		s64 skip = at % b->align;
@@ -125,6 +189,13 @@ static s64 bdev_pread(struct ntfs_device *dev, void *buf, s64 count, s64 off)
 			break;
 	}
 	return done;
+}
+
+static int read_sector(struct bdev *b, char *buf, s64 off)
+{
+	if (!cached_pread(b, buf, b->align, off))
+		return 0;
+	return full_pread(b->fd, buf, b->align, off) == b->align ? 0 : -1;
 }
 
 static s64 bdev_pwrite(struct ntfs_device *dev, const void *buf, s64 count,
@@ -153,16 +224,20 @@ static s64 bdev_pwrite(struct ntfs_device *dev, const void *buf, s64 count,
 		span = (skip + want + b->align - 1) / b->align * b->align;
 		tail = span - b->align;
 		/* keep the neighbours of a partly written sector */
-		if (skip && full_pread(b->fd, b->bounce, b->align,
-				       at - skip) != b->align)
+		if (skip && read_sector(b, b->bounce, at - skip))
 			goto short_read;
 		if ((skip + want) % b->align && (tail || !skip) &&
-		    full_pread(b->fd, b->bounce + tail, b->align,
-			       at - skip + tail) != b->align)
+		    read_sector(b, b->bounce + tail, at - skip + tail))
 			goto short_read;
 		memcpy(b->bounce + skip, (const char *)buf + done, want);
-		if (full_pwrite(b->fd, b->bounce, span, at - skip))
+		if (full_pwrite(b->fd, b->bounce, span, at - skip)) {
+			int err = errno;
+
+			cache_update(b, NULL, span, at - skip);
+			errno = err;
 			return done ? done : -1;
+		}
+		cache_update(b, b->bounce, span, at - skip);
 		done += want;
 	}
 	return done;
@@ -300,6 +375,8 @@ static void bdev_destroy(struct bdev *b)
 		return;
 	close(b->fd);
 	free(b->bounce);
+	free(b->lines);
+	free(b->tags);
 	free(b);
 }
 
@@ -330,6 +407,15 @@ int nb_open(int fd, int flags, nb_vol **out)
 	if (posix_memalign((void **)&b->bounce, MEM_ALIGN,
 			   IO_CHUNK + b->align)) {
 		b->bounce = NULL;
+		ret = -ENOMEM;
+		goto fail;
+	}
+	b->tags = calloc(LINES, sizeof(*b->tags));
+	/* large and untouched: takes memory only as it fills up */
+	if (posix_memalign((void **)&b->lines, MEM_ALIGN,
+			   (size_t)LINES * LINE_SIZE))
+		b->lines = NULL;
+	if (!b->tags || !b->lines) {
 		ret = -ENOMEM;
 		goto fail;
 	}
