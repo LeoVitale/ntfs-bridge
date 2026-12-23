@@ -163,7 +163,8 @@ step("opens folders and goes back", async () => {
 step("filters without caring about accents", async () => {
   await browser.$('input[type="search"]').setValue("relatorio");
   await browser.waitUntil(async () => (await rows()).length === 2);
-  await browser.keys(Array(9).fill("Backspace")); // clearValue() does not reach React
+  // clearValue() does not reach React, and keys() presses a list as one chord.
+  for (let i = 0; i < 9; i++) await browser.keys("Backspace");
   await browser.waitUntil(async () => (await rows()).length > 2);
 });
 
