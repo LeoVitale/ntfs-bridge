@@ -27,6 +27,10 @@ impl Sessions {
         }
         let slot = lock(&self.open).entry(id.to_owned()).or_default().clone();
         let mut slot = lock(&slot);
+        // Ejected from Finder or unplugged since: start over.
+        if slot.as_mut().is_some_and(|v| v.info().is_err_and(|e| e.code == "disconnected")) {
+            *slot = None;
+        }
         if slot.is_none() {
             match ntfs_core::open_drive(id, mode) {
                 Ok(v) => *slot = Some(v),

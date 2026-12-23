@@ -89,7 +89,15 @@ jobs:
           # Stands in for the password prompt, which nobody can answer here.
           sudo chown "$USER" "/dev/$id" "/dev/r$id"
           target/debug/examples/disk_check finder "$id" finder
+          cp disk.img pulled.img
           mv disk.img disk.vhd
+      - name: Pull the cable in the middle of a copy
+        run: |
+          set -euo pipefail
+          disk=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage pulled.img | awk '/Windows_NTFS/ {print $1}')
+          id=${disk#/dev/}
+          sudo chown "$USER" "/dev/$id" "/dev/r$id"
+          target/debug/examples/disk_check unplug "$id" -
       - uses: actions/upload-artifact@v7
         with: { name: disk-mac, path: disk.vhd, retention-days: 3 }
 

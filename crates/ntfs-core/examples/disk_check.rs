@@ -6,6 +6,8 @@
 //!   disk_check verify <drive> <tag>   checks /<tag> written elsewhere
 //!   disk_check finder <drive> <tag>   macOS: works on it through Finder, then
 //!                                     ejects it there and leaves /<tag>
+//!   disk_check unplug <drive> <tag>   macOS: detaches it in the middle of a
+//!                                     copy, as if someone pulled the cable
 
 use ntfs_core::*;
 use std::fs;
@@ -85,6 +87,32 @@ fn finder(mut v: Box<dyn Volume>, id: &str, tag: &str) {
     assert!(!list_drives().unwrap().iter().any(|d| d.id == id), "still powered");
 }
 
+fn unplug(mut v: Box<dyn Volume>, id: &str) {
+    let place = v.info().unwrap().location.expect("not mounted");
+    let file = Path::new(&place).join("interrompido.bin");
+    let copy = std::thread::spawn(move || {
+        let mut f = fs::File::create(file)?;
+        for _ in 0..100_000 {
+            std::io::Write::write_all(&mut f, &data(65_536))?;
+            f.sync_all()?;
+        }
+        std::io::Result::Ok(())
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let whole = format!("/dev/{}", id.rsplit_once('s').map_or(id, |(d, _)| d));
+    let out = std::process::Command::new("hdiutil").args(["detach", "-force", &whole]).output();
+    println!("{out:?}");
+    let start = std::time::Instant::now();
+    println!("the copy ended with {:?}", copy.join().unwrap().unwrap_err());
+    while Path::new(&place).exists() {
+        assert!(start.elapsed().as_secs() < 20, "still in Finder");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    println!("out of Finder after {:?}", start.elapsed());
+    assert_eq!(v.info().unwrap_err().code, "disconnected");
+    v.close().unwrap();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -99,8 +127,10 @@ fn main() {
 
     let mut v = open_drive(id, OpenMode::Auto).unwrap();
     println!("{:?}", v.info().unwrap());
-    if cmd == "finder" {
-        return finder(v, id, tag);
+    match cmd {
+        "finder" => return finder(v, id, tag),
+        "unplug" => return unplug(v, id),
+        _ => {}
     }
     if cmd == "write" {
         let tmp = tempfile::tempdir().unwrap();
