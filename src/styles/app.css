@@ -88,6 +88,9 @@ button:disabled { opacity: 0.45; }
 
 .banner { display: flex; align-items: center; gap: 16px; margin: 0 24px 14px; padding: 10px 14px; border-radius: 8px; background: var(--gold-wash); }
 .banner p { flex: 1; text-wrap: pretty; }
+.shown-in { display: flex; align-items: center; gap: 16px; margin: 0 24px 14px; }
+.shown-in p { flex: 1; color: var(--muted); text-wrap: pretty; }
+.shown-in .button { white-space: nowrap; }
 .banner strong { color: var(--gold); }
 
 .bar { display: flex; align-items: center; gap: 6px; padding: 0 24px 0 16px; }

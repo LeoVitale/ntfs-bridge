@@ -16,6 +16,8 @@ export interface Gateway {
   cancelTransfer(): Promise<void>;
   /** False when the system still has to confirm it in its own window. */
   ejectDrive(drive: string): Promise<boolean>;
+  /** Opens the drive in Finder or Explorer. */
+  revealDrive(drive: string): Promise<void>;
   forgetDrive(drive: string): Promise<void>;
   pick(what: PickKind): Promise<string[]>;
 }

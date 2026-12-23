@@ -75,8 +75,8 @@ jobs:
           disk=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage disk.img | awk '/Windows_NTFS/ {print $1}')
           id=${disk#/dev/}
           diskutil info "$id"
-          sudo target/debug/examples/disk_check verify "$id" windows
-          sudo target/debug/examples/disk_check write "$id" mac
+          sudo -H target/debug/examples/disk_check verify "$id" windows
+          sudo -H target/debug/examples/disk_check write "$id" mac
           echo "--- macOS's own NTFS driver reads what we wrote"
           diskutil mount "$id"
           ls "/Volumes/Viagem/mac/muitos" | wc -l | grep -qw 300

@@ -5,6 +5,13 @@ use session::Sessions;
 use std::sync::Arc;
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
+fn show_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -20,6 +27,7 @@ pub fn run() {
             commands::delete_entries,
             commands::cancel_transfer,
             commands::eject_drive,
+            commands::reveal_drive,
             commands::forget_drive,
             commands::pick,
         ])
@@ -28,7 +36,14 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.state::<Arc<Sessions>>().is_busy() {
                     api.prevent_close();
-                    let _ = window.emit("close-blocked", ());
+                    let _ = window.emit("close-blocked", "copying");
+                } else if cfg!(target_os = "macos")
+                    && window.state::<Arc<Sessions>>().has_open_drives()
+                {
+                    // The drive lives in Finder as long as the app runs, so
+                    // closing the window only puts it away. Cmd+Q quits.
+                    api.prevent_close();
+                    let _ = window.hide();
                 }
             }
         })
@@ -40,8 +55,17 @@ pub fn run() {
                 // Cmd+Q does not go through the window.
                 RunEvent::ExitRequested { api, .. } if sessions.is_busy() => {
                     api.prevent_exit();
-                    let _ = app.emit("close-blocked", ());
+                    let _ = app.emit("close-blocked", "copying");
                 }
+                RunEvent::ExitRequested { api, .. } => {
+                    if sessions.release_all().is_err() {
+                        api.prevent_exit();
+                        show_window(app);
+                        let _ = app.emit("close-blocked", "in_use");
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                RunEvent::Reopen { .. } => show_window(app),
                 RunEvent::Exit => {
                     sessions.cancel();
                     sessions.close_all();

@@ -4,12 +4,17 @@ Leia e grave SSDs e HDs em NTFS no Mac e no Windows, com o mesmo app.
 
 - Copie arquivos e pastas nos dois sentidos, arrastando ou pelos botões.
 - Crie pastas, renomeie, exclua e ejete.
+- Arraste, solte e edite direto pelo Finder ou pelo Explorador de Arquivos.
 - No Mac, não instala extensão de kernel nem macFUSE.
 
 ## Como funciona
 
 O macOS só lê NTFS. O app solta o drive do macOS e trabalha direto na partição com a biblioteca
 [NTFS-3G](https://github.com/tuxera/ntfs-3g), que vai embutida. No Windows, usa o driver do próprio sistema.
+
+Para o drive aparecer no Finder, o app serve o conteúdo dele por NFS só para o próprio Mac (`127.0.0.1`), e o cliente
+NFS do macOS o monta em `~/NTFS Bridge/<nome do drive>`. O drive fica lá enquanto o app estiver aberto. Fechar a janela
+não encerra o app; Cmd+Q encerra e devolve o drive ao macOS.
 
 ```
 src/                 Interface: React + TypeScript
@@ -20,6 +25,8 @@ src/                 Interface: React + TypeScript
 src-tauri/           Casca do app: comandos, sessões abertas, diálogos do sistema
 crates/ntfs-core/    Motor: trait Volume e suas duas implementações
   src/raw.rs         NTFS-3G direto na partição (Mac)
+  src/nfs.rs         Servidor NFS local que o Finder usa (Mac)
+  src/mount.rs       Montagem no Finder, ejeção e desmontagem (Mac)
   src/native.rs      Driver do sistema (Windows)
   src/ops.rs         Cópias com progresso, cancelamento e conflitos
   csrc/bridge.c      Camada em C sobre a libntfs-3g
@@ -37,8 +44,10 @@ crates/ntfs-core/    Motor: trait Volume e suas duas implementações
 ### Limites
 
 - Não abre volumes com BitLocker, nem lê arquivos criptografados (EFS) ou compactados pelo CompactOS.
-- No Mac, o drive aparece dentro do app, não no Finder, enquanto está aberto.
-- Uma cópia por vez. A exclusão é definitiva.
+- No Mac, o drive só fica gravável no Finder com o app aberto, e aparece como disco de rede.
+- Pelo Finder não dá para criar links simbólicos no drive, nem copiar programas que os contêm. Marcadores (tags) e
+  outros atributos do Mac ficam em arquivos `._nome`, ocultos no Windows.
+- Uma cópia por vez dentro do app. A exclusão é definitiva, também pelo Finder.
 
 ## Instalar
 

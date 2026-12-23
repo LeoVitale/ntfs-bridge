@@ -144,6 +144,20 @@ pub async fn eject_drive(sessions: Shared<'_>, drive: String) -> Result<bool> {
 }
 
 /// The drive was pulled out: let go of it without expecting an answer.
+/// Opens the drive in Finder or Explorer.
+#[tauri::command]
+pub async fn reveal_drive(sessions: Shared<'_>, drive: String) -> Result<()> {
+    let s = sessions.inner().clone();
+    blocking(move || {
+        let place = s.with(&drive, |v| v.info())?.location;
+        let place = place.ok_or_else(|| Error::new("not_found", drive))?;
+        let program = if cfg!(windows) { "explorer.exe" } else { "/usr/bin/open" };
+        std::process::Command::new(program).arg(place).spawn()?.wait()?;
+        Ok(())
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn forget_drive(sessions: Shared<'_>, drive: String) -> Result<()> {
     let s = sessions.inner().clone();

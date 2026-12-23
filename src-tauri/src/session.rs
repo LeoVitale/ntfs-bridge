@@ -47,7 +47,12 @@ impl Sessions {
         f(volume.as_mut())
     }
 
+    /// Fails with `busy`, and stays open, while another program uses it.
     pub fn close(&self, id: &str) -> Result<()> {
+        match self.with(id, |v| v.detach()) {
+            Err(e) if e.code == "not_open" => return Ok(()),
+            other => other?,
+        }
         let slot = lock(&self.open).remove(id);
         match slot.and_then(|s| lock(&s).take()) {
             Some(v) => v.close(),
@@ -55,10 +60,31 @@ impl Sessions {
         }
     }
 
+    fn ids(&self) -> Vec<String> {
+        lock(&self.open).keys().cloned().collect()
+    }
+
+    pub fn has_open_drives(&self) -> bool {
+        !lock(&self.open).is_empty()
+    }
+
+    /// Before quitting. The first drive in use stops it.
+    pub fn release_all(&self) -> Result<()> {
+        for id in self.ids() {
+            self.close(&id)?;
+            ntfs_core::hand_back(&id);
+        }
+        Ok(())
+    }
+
+    /// The app is ending no matter what, for instance because the computer is
+    /// shutting down.
     pub fn close_all(&self) {
-        let ids: Vec<String> = lock(&self.open).keys().cloned().collect();
-        for id in ids {
-            let _ = self.close(&id);
+        for id in self.ids() {
+            let slot = lock(&self.open).remove(&id);
+            if let Some(v) = slot.and_then(|s| lock(&s).take()) {
+                let _ = v.close();
+            }
             ntfs_core::hand_back(&id);
         }
     }

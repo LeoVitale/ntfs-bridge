@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { crumbs, filterEntries, nameProblem, sortEntries } from "../domain/entries";
 import { explainReadOnly } from "../domain/errors";
-import { plural } from "../domain/format";
+import { fileManager, plural } from "../domain/format";
 import { Capacity } from "./Capacity";
 import { Confirm, NameDialog } from "./Dialog";
 import { useApp } from "./context";
@@ -31,6 +31,18 @@ export function DriveView({ dragging }: { dragging: boolean }) {
     <div className="drive-view">
       <Capacity />
       {info.readOnly && <ReadOnlyBanner reason={info.readOnlyReason} onForce={() => setOpen("force")} />}
+
+      {info.location && (
+        <div className="shown-in">
+          <p>
+            Este drive está no {fileManager(info.location)}. Arraste, solte e edite por lá como em qualquer disco
+            {fileManager(info.location) === "Finder" && ", com este app aberto"}.
+          </p>
+          <button className="button" onClick={() => void s.reveal()}>
+            <Icon name="folder" /> Abrir no {fileManager(info.location)}
+          </button>
+        </div>
+      )}
 
       <div className="bar">
         <button className="icon-button" aria-label="Pasta acima" title="Pasta acima" disabled={s.path === "/" || busy} onClick={() => void s.goUp()}>

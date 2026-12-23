@@ -90,6 +90,30 @@ it("blocks writing on an unsafe drive until the person insists", async () => {
   await waitFor(() => expect(screen.getByRole("button", { name: "Nova pasta" })).toBeEnabled());
 });
 
+it("opens the drive in Finder, or in Explorer on Windows", async () => {
+  const { user, gateway } = await opened();
+  await user.click(screen.getByRole("button", { name: "Abrir no Finder" }));
+  expect(gateway.calls).toContain("reveal d1");
+  gateway.location = "E:\\";
+  act(() => void window.dispatchEvent(new Event("focus")));
+  expect(await screen.findByRole("button", { name: "Abrir no Explorador de Arquivos" })).toBeInTheDocument();
+});
+
+it("shows what changed in Finder when the window comes back", async () => {
+  const { gateway } = await opened();
+  gateway.add("/do finder.txt");
+  act(() => void window.dispatchEvent(new Event("focus")));
+  expect(await screen.findByText("do finder.txt")).toBeInTheDocument();
+});
+
+it("keeps the drive open when another program is using it", async () => {
+  const { user, gateway } = await opened();
+  gateway.failNext = { code: "busy", detail: "" };
+  await user.click(screen.getByRole("button", { name: "Ejetar Viagem" }));
+  expect(await screen.findByText(/Outro programa está usando o drive/)).toBeInTheDocument();
+  expect(screen.getByRole("listbox")).toBeInTheDocument();
+});
+
 it("offers no way around a hibernated Windows", async () => {
   const gateway = new FakeGateway();
   gateway.readOnlyReason = "hibernated";

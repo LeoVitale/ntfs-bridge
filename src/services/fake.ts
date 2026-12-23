@@ -9,6 +9,7 @@ export class FakeGateway implements Gateway {
   files = new Map<string, Entry>();
   picks: string[] = [];
   readOnlyReason: string | null = null;
+  location: string | null = "/Users/ana/NTFS Bridge/Viagem";
   failNext: AppError | null = null;
   calls: string[] = [];
   /** When set, a copy waits for finish() or cancelTransfer(). */
@@ -45,7 +46,7 @@ export class FakeGateway implements Gateway {
     const readOnly = this.readOnlyReason !== null;
     return {
       entries,
-      info: { label: "Viagem", total: 1000e9, free: 400e9, readOnly, readOnlyReason: this.readOnlyReason },
+      info: { label: "Viagem", total: 1000e9, free: 400e9, readOnly, readOnlyReason: this.readOnlyReason, location: this.location },
     };
   }
   async createFolder(_: string, path: string) {
@@ -92,6 +93,9 @@ export class FakeGateway implements Gateway {
     this.step(`eject ${id}`);
     this.drives = this.drives.filter((d) => d.id !== id);
     return true;
+  }
+  async revealDrive(id: string) {
+    this.step(`reveal ${id}`);
   }
   async forgetDrive(id: string) {
     this.calls.push(`forget ${id}`);

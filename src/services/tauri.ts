@@ -24,6 +24,7 @@ export const tauriGateway: Gateway = {
     invoke("delete_entries", { drive, paths, onProgress: channel(onProgress) }),
   cancelTransfer: () => invoke("cancel_transfer"),
   ejectDrive: (drive) => invoke("eject_drive", { drive }),
+  revealDrive: (drive) => invoke("reveal_drive", { drive }),
   forgetDrive: (drive) => invoke("forget_drive", { drive }),
   pick: (what) => invoke("pick", { what }),
 };
@@ -32,7 +33,7 @@ export const tauriGateway: Gateway = {
 export function listenToWindow(on: {
   dragging: (over: boolean) => void;
   dropped: (paths: string[]) => void;
-  closeBlocked: () => void;
+  closeBlocked: (why: "copying" | "in_use") => void;
 }): () => void {
   const pending = [
     getCurrentWebview().onDragDropEvent(({ payload }) => {
@@ -43,7 +44,7 @@ export function listenToWindow(on: {
         if (payload.paths.length) on.dropped(payload.paths);
       }
     }),
-    listen("close-blocked", on.closeBlocked),
+    listen<"copying" | "in_use">("close-blocked", (e) => on.closeBlocked(e.payload)),
   ];
   return () => pending.forEach((p) => void p.then((stop) => stop()));
 }

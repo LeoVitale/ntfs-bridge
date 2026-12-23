@@ -1,5 +1,8 @@
 const UNITS = ["B", "KB", "MB", "GB", "TB"];
 
+/** The program that shows files, judging by a path it can open. */
+export const fileManager = (location: string) => (/^[A-Z]:/i.test(location) ? "Explorador de Arquivos" : "Finder");
+
 /** Decimal units, as Finder and drive boxes use. */
 export function formatBytes(bytes: number): string {
   let value = bytes;

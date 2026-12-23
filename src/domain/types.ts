@@ -12,6 +12,8 @@ export interface VolumeInfo {
   free: number;
   readOnly: boolean;
   readOnlyReason: string | null;
+  /** Where Finder or Explorer shows the drive, if it does. */
+  location: string | null;
 }
 
 export type Kind = "file" | "dir" | "special";

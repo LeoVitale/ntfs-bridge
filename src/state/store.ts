@@ -60,6 +60,7 @@ export interface State {
   cancelTransfer(): Promise<void>;
   answerConflict(choice: OnConflict | null): Promise<void>;
   eject(id: string): Promise<void>;
+  reveal(): Promise<void>;
   notify(tone: Notice["tone"], text: string): void;
   dismissNotice(): void;
 }
@@ -315,13 +316,19 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
               : "Escolha o drive na janela do Windows para terminar de ejetar.",
           );
         } catch (e) {
-          if (get().driveId === id) {
+          // Still in use: nothing happened, so the drive stays open.
+          if (get().driveId === id && toAppError(e).code !== "busy") {
             visit++;
             set(closed);
           }
           fail(e);
         }
         await get().refreshDrives();
+      },
+
+      async reveal() {
+        const { driveId } = get();
+        if (driveId) await gateway.revealDrive(driveId).catch(fail);
       },
 
       notify: (tone, text) => set({ notice: { id: ++noticeId, tone, text } }),

@@ -4,5 +4,7 @@
 <dict>
 	<key>NSRemovableVolumesUsageDescription</key>
 	<string>O NTFS Bridge precisa acessar o drive externo para ler e gravar seus arquivos.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>O NTFS Bridge mostra o drive no Finder como um disco de rede deste próprio Mac e precisa acessá-lo.</string>
 </dict>
 </plist>

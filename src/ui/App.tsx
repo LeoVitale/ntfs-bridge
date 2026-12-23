@@ -10,7 +10,7 @@ import { Welcome } from "./Welcome";
 export type Listen = (on: {
   dragging: (over: boolean) => void;
   dropped: (paths: string[]) => void;
-  closeBlocked: () => void;
+  closeBlocked: (why: "copying" | "in_use") => void;
 }) => () => void;
 
 const POLL_MS = 3000;
@@ -33,6 +33,16 @@ export function App({ store, listen }: { store: Store; listen: Listen }) {
     };
   }, [store]);
 
+  useEffect(() => {
+    // Files may have changed in Finder or Explorer in the meantime.
+    const refresh = () => {
+      const s = store.getState();
+      if (s.info && !s.transfer) void s.reload();
+    };
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [store]);
+
   useEffect(
     () =>
       listen({
@@ -42,8 +52,15 @@ export function App({ store, listen }: { store: Store; listen: Listen }) {
           if (s.info) void s.copyToDrive(paths);
           else s.notify("error", "Abra um drive antes de soltar os arquivos.");
         },
-        closeBlocked: () =>
-          store.getState().notify("error", "Há uma cópia em andamento. Espere terminar ou cancele antes de sair."),
+        closeBlocked: (why) =>
+          store
+            .getState()
+            .notify(
+              "error",
+              why === "in_use"
+                ? "Outro programa está usando o drive. Feche os arquivos abertos nele antes de sair."
+                : "Há uma cópia em andamento. Espere terminar ou cancele antes de sair.",
+            ),
       }),
     [store, listen],
   );
