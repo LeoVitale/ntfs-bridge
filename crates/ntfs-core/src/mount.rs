@@ -172,7 +172,9 @@ fn mount(port: u16, path: &Path, read_only: bool) -> Result<()> {
         io = crate::nfs::MAX_IO,
         mode = if read_only { "ro" } else { "rw" },
     );
-    run(Command::new("/sbin/mount_nfs").args(["-o", &options, "127.0.0.1:/"]).arg(path))
+    let host = std::env::var("NB_HOST").unwrap_or("127.0.0.1".into());
+    let options = if host == "127.0.0.1" { options } else { format!("{options},localhost,inet") };
+    run(Command::new("/sbin/mount_nfs").args(["-o", &options, &format!("{host}:/")]).arg(path))
 }
 
 fn unmount(path: &Path, force: bool) -> Result<()> {
