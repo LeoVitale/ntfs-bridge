@@ -13,7 +13,7 @@ O macOS só lê NTFS. O app solta o drive do macOS e trabalha direto na partiç�
 [NTFS-3G](https://github.com/tuxera/ntfs-3g), que vai embutida. No Windows, usa o driver do próprio sistema.
 
 Para o drive aparecer no Finder, o app serve o conteúdo dele por NFS só para o próprio Mac (`127.0.0.1`), e o cliente
-NFS do macOS o monta em `~/NTFS Bridge/<nome do drive>`. O drive fica lá enquanto o app estiver aberto. Fechar a janela
+NFS do macOS o monta em `~/NTFS Bridge/<nome do drive>`. Na barra lateral do Finder ele aparece com o nome do drive. O drive fica lá enquanto o app estiver aberto. Fechar a janela
 não encerra o app; Cmd+Q encerra e devolve o drive ao macOS.
 
 ```

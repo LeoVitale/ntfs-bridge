@@ -18,7 +18,7 @@ script() { osascript -e 'with timeout of 60 seconds' -e "$1" -e 'end timeout'; }
 
 step "It is a disk of its own, with real numbers, and we are not root" <<'STEP'
 [ "$(id -u)" != 0 ]
-mount | grep -F "$drive"
+mount | grep -F "$(basename "$drive"):/ on $drive (" # the name in the sidebar
 df -h "$drive"
 ls -la "$drive"
 STEP
@@ -105,6 +105,7 @@ STEP
 
 step "What Finder shows" <<'STEP'
 open "$drive"
+script 'tell application "Finder" to set bounds of front window to {60, 40, 960, 700}' || true
 sleep 4
 script 'tell application "Finder" to get name of every disk' || true
 if screencapture -x "$local/shot.png"; then

@@ -172,7 +172,25 @@ fn mount(port: u16, path: &Path, read_only: bool) -> Result<()> {
         io = crate::nfs::MAX_IO,
         mode = if read_only { "ro" } else { "rw" },
     );
-    run(Command::new("/sbin/mount_nfs").args(["-o", &options, "127.0.0.1:/"]).arg(path))
+    // Finder's sidebar shows the server's name, so give it the drive's. With
+    // `localhost` the name is only for show and the address is this Mac. The
+    // option is undocumented, hence the second try without it.
+    let label = path.file_name().unwrap_or_default().to_string_lossy();
+    let named = format!("{options},localhost,inet");
+    let source = format!("{}:/", server_name(&label));
+    run(Command::new("/sbin/mount_nfs").args(["-o", &named, "--", &source]).arg(path)).or_else(|e| {
+        eprintln!("mount with the drive's name failed: {e}");
+        run(Command::new("/sbin/mount_nfs").args(["-o", &options, "127.0.0.1:/"]).arg(path))
+    })
+}
+
+/// `mount_nfs` gives these characters a meaning of their own in a server name.
+fn server_name(label: &str) -> String {
+    let name = label.replace([':', ',', '/', '[', ']', '<', '>'], " ");
+    match name.split_whitespace().collect::<Vec<_>>().join(" ") {
+        n if n.is_empty() => "NTFS".to_owned(),
+        n => n,
+    }
 }
 
 fn unmount(path: &Path, force: bool) -> Result<()> {
@@ -237,4 +255,16 @@ fn is_mounted(path: &Path) -> bool {
         let on = unsafe { CStr::from_ptr(m.f_mntonname.as_ptr()) };
         on.to_bytes() == path.as_os_str().as_encoded_bytes()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::server_name;
+
+    #[test]
+    fn server_names_keep_the_label_readable() {
+        assert_eq!(server_name("Fotos e Vídeos"), "Fotos e Vídeos");
+        assert_eq!(server_name("A:/b, <c> [d]"), "A b c d");
+        assert_eq!(server_name("::"), "NTFS");
+    }
 }
