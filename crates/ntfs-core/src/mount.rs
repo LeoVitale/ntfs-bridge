@@ -44,6 +44,7 @@ pub fn show_in_finder(
         }
     };
     let server = Server::start(vol)?;
+    let _ = std::fs::write("/tmp/port", server.port().to_string());
     let result = mount(server.port(), &path, info.read_only);
     server.seal();
     if let Err(e) = result {
@@ -175,7 +176,7 @@ fn mount(port: u16, path: &Path, read_only: bool) -> Result<()> {
     let options = format!(
         "vers=3,tcp,port={port},mountport={port},hard,intr,deadtimeout=60,mutejukebox,locallocks,nordirplus,nonegnamecache,nosuid,\
          rsize={io},wsize={io},readahead=16,{mode}",
-        io = crate::nfs::MOUNT_IO,
+        io = std::env::var("NB_IO").unwrap_or(crate::nfs::MOUNT_IO.to_string()),
         mode = if read_only { "ro" } else { "rw" },
     );
     // Finder's sidebar shows the server's name, so give it the drive's. With
