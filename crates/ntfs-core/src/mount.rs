@@ -44,6 +44,7 @@ pub fn show_in_finder(
         }
     };
     let server = Server::start(vol)?;
+    let _ = std::fs::write("/tmp/port", server.port().to_string());
     let result = mount(server.port(), &path, info.read_only);
     server.seal();
     if let Err(e) = result {
