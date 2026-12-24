@@ -12,11 +12,13 @@ jobs:
       - uses: actions/checkout@v7
         with: { fetch-depth: 0 }
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p ntfs-core --example disk_check
-      - run: |
+      - run: cargo build --release -p ntfs-core --example disk_check
+      - timeout-minutes: 6
+        run: |
+          set -x; df -h /tmp | tail -1
           mkdir /tmp/x; tar -xzf xpg.tgz -C /tmp/x
           disk=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage /tmp/x/big.img | awk '{print $1}' | head -1)
           id=${disk#/dev/}
           sudo chown "$USER" "/dev/$id" "/dev/r$id"
-          ( target/debug/examples/disk_check finder "$id" x > /tmp/out.txt 2>&1 < /dev/null; echo "exit $? panicked" >> /tmp/out.txt ) &
+          ( target/release/examples/disk_check finder "$id" x > /tmp/out.txt 2>&1 < /dev/null; echo "exit $? panicked" >> /tmp/out.txt ) &
           bash watch.sh "${{ matrix.io }}-${{ matrix.n }}" 210
