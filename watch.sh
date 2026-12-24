@@ -1,0 +1,18 @@
+# watch.sh <name> <seconds>: heartbeat to stdout and to a commit status
+start=$(date +%s)
+while :; do
+  t=$(( $(date +%s) - start )); [ $t -gt $2 ] && break
+  pid=$(pgrep -x disk_check | head -1)
+  mem=$(vm_stat | awk '/Pages free/{f=$3}/Anonymous/{a=$3}/File-backed/{b=$3}/wired/{w=$4}/occupied by comp/{c=$5}END{printf "free%d anon%d file%d wired%d comp%d MB",f/64,a/64,b/64,w/64,c/64}')
+  st=$(ps -o state=,rss=,time= -p "$pid" 2>/dev/null | xargs)
+  last=$(tail -1 /tmp/out.txt | cut -c1-40)
+  img=$(du -m /tmp/x/big.img | cut -f1)
+  line="t=$t img=$img $mem ps=[$st] $last"
+  echo "$line"
+  ( gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=pending -f "context=$1" -f "description=$(echo "$line" | cut -c1-138)" >/dev/null 2>&1 & )
+  if [ $((t / 60)) != "${m:-0}" ]; then m=$((t / 60)); sudo sample "$pid" 1 -mayDie 2>/dev/null | sed -n '/Call graph/,/Total number/p' | head -60; fi
+  grep -q "panicked" /tmp/out.txt && break
+  sleep 5
+done
+echo "=== out"; cat /tmp/out.txt; echo "=== log"; cat ~/Library/Logs/NTFS*.log | head -60
+echo "=== kernel"; sudo dmesg | grep -i "nfs\|vm_page\|jetsam" | tail -20; mount | grep nfs
