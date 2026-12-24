@@ -94,6 +94,14 @@ impl Client {
     }
 
     fn send(&mut self, program: u32, proc: u32, args: &[Vec<u8>]) -> Answer {
+        let xid = self.post(program, proc, args);
+        let mut a = self.receive();
+        assert_eq!([a.u32(), a.u32(), a.u32(), a.u32(), a.u32(), a.u32()], [xid, 1, 0, 0, 0, 0]);
+        a
+    }
+
+    /// Without waiting for the reply.
+    fn post(&mut self, program: u32, proc: u32, args: &[Vec<u8>]) -> u32 {
         self.xid += 1;
         let auth = [num(0), opaque(b"mac"), num(self.uid), num(0), num(0)].concat();
         let head = [self.xid, 0, 2, program, 3, proc, 1].map(num).concat();
@@ -102,13 +110,15 @@ impl Client {
         let (a, b) = call.split_at(20);
         self.stream.write_all(&[num(20), a.to_vec()].concat()).unwrap();
         self.stream.write_all(&[num(b.len() as u32 | 1 << 31), b.to_vec()].concat()).unwrap();
+        self.xid
+    }
+
+    fn receive(&mut self) -> Answer {
         let mut head = [0; 4];
         self.stream.read_exact(&mut head).unwrap();
         let mut reply = vec![0; (u32::from_be_bytes(head) & 0x7fff_ffff) as usize];
         self.stream.read_exact(&mut reply).unwrap();
-        let mut a = Answer(reply, 0);
-        assert_eq!([a.u32(), a.u32(), a.u32(), a.u32(), a.u32(), a.u32()], [self.xid, 1, 0, 0, 0, 0]);
-        a
+        Answer(reply, 0)
     }
 
     fn nfs(&mut self, proc: u32, args: &[Vec<u8>]) -> std::result::Result<Answer, u32> {
@@ -552,6 +562,51 @@ fn a_drive_that_stops_for_a_while_loses_nothing() {
     drop(stalled);
     c.remove(&root, "a.bin", false).unwrap();
     assert_eq!(c.remove(&root, "a.bin", false).unwrap_err(), NOENT);
+    s.stop().unwrap();
+    fx.verify();
+}
+
+/// macOS sends many writes without waiting. Those that continue each other are
+/// joined, and each still gets its own answer.
+#[test]
+fn writes_sent_ahead_all_arrive() {
+    let fx = Fixture::new();
+    let (s, mut c, root) = serve(&fx);
+    let files = [c.create(&root, "a").unwrap(), c.create(&root, "b").unwrap()];
+    let data = [pattern(3_000_000, 1), pattern(3_000_000, 2)];
+    const BLOCK: usize = 50_001;
+    let mut sent = BTreeMap::new();
+    // Holding the drive lets them pile up.
+    let stalled = s.stall();
+    for i in 0..61 {
+        let block = if i % 7 == 3 { i + 1 } else if i % 7 == 4 { i - 1 } else { i };
+        for f in 0..2 {
+            let at = block * BLOCK;
+            let Some(part) = data[f].get(at..(at + BLOCK).min(3_000_000)) else { continue };
+            let offset = (at as u64).to_be_bytes().to_vec();
+            let args = [opaque(&files[f]), offset, num(part.len() as u32), num(0), opaque(part)];
+            sent.insert(c.post(100_003, 7, &args), part.len() as u32);
+        }
+    }
+    drop(stalled);
+    let mut sizes = Vec::new();
+    while !sent.is_empty() {
+        let mut a = c.receive();
+        let xid = a.u32();
+        a.1 += 20;
+        assert_eq!(a.u32(), 0);
+        assert_eq!(a.u32(), 1);
+        let before = a.u64();
+        a.1 += 16;
+        sizes.push((before, a.some_attrs().unwrap().size));
+        assert_eq!(Some(a.u32()), sent.remove(&xid));
+        a.1 += 12;
+        a.end();
+    }
+    assert!(sizes.iter().all(|s| s.0 <= s.1));
+    for f in 0..2 {
+        assert!(c.read_all(&files[f]) == data[f]);
+    }
     s.stop().unwrap();
     fx.verify();
 }

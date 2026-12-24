@@ -16,8 +16,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Largest read or write in one request.
+/// Largest read or write in one request that we accept.
 pub const MAX_IO: u32 = 1 << 20;
+/// What the mount asks for. macOS sends up to 128 writes ahead, and on a
+/// connection to itself they all sit in the network memory of the kernel. With
+/// larger ones a long copy uses that up, and then everything on the network
+/// waits, this server's replies included.
+#[cfg(target_os = "macos")]
+pub const MOUNT_IO: u32 = 128 << 10;
 const MAX_RECORD: usize = MAX_IO as usize + 4096;
 const MAX_REPLY_LISTING: usize = 256 * 1024;
 
@@ -26,10 +32,10 @@ const MAX_REPLY_LISTING: usize = 256 * 1024;
 const QUIET: Duration = Duration::from_secs(1);
 const FLUSH_EVERY: Duration = Duration::from_secs(5);
 
-/// macOS declares a server that says nothing for 12 seconds "interrupted", and
+/// macOS declares a server that says nothing for 5 seconds "interrupted", and
 /// soon after takes the disk away in the middle of a copy. So when a drive
 /// stops for a while, somebody is told to try again later this often.
-const PATIENCE: Duration = Duration::from_secs(4);
+const PATIENCE: Duration = Duration::from_secs(3);
 /// How long the result of a request answered with "later" is kept. macOS asks
 /// again after at most 30 seconds.
 const KEEP_LATE: Duration = Duration::from_secs(45);
@@ -278,10 +284,15 @@ struct Job {
     peer: Peer,
 }
 
+/// Several requests only if they are writes joined into one.
 struct Running {
+    since: Instant,
+    senders: Vec<Sender>,
+}
+
+struct Sender {
     call: Call,
     peer: Peer,
-    since: Instant,
     /// Already told to come back later.
     put_off: bool,
 }
@@ -583,6 +594,50 @@ fn accepted(xid: u32, code: u32) -> Output {
     out
 }
 
+/// The arguments of a WRITE.
+struct Write3<'a> {
+    handle: &'a [u8],
+    offset: u64,
+    data: &'a [u8],
+}
+
+impl<'a> Write3<'a> {
+    fn read(job: &'a Job) -> Option<Self> {
+        if !job.call.is_nfs() || job.call.proc != 7 {
+            return None;
+        }
+        let mut input = Input(&job.record[job.call.args..]);
+        let mut read = || {
+            let (handle, offset) = (input.opaque()?, input.u64()?);
+            let (count, _stable) = (input.u32()?, input.u32()?);
+            let data = input.opaque()?.get(..count as usize).ok_or(Garbage)?;
+            Ok::<_, Garbage>(Self { handle, offset, data })
+        };
+        read().ok().filter(|w| !w.data.is_empty())
+    }
+}
+
+impl Work {
+    /// Takes the waiting writes that go on where this one ends. They were all
+    /// sent without waiting for each other, so their order is ours to choose.
+    fn continuations(&mut self, first: &Job) -> Vec<Job> {
+        let mut out = Vec::new();
+        let Some(w) = Write3::read(first) else { return out };
+        let (handle, mut end) = (w.handle, w.offset.saturating_add(w.data.len() as u64));
+        let mut room = (MAX_IO as usize).saturating_sub(w.data.len());
+        while let Some((i, len)) = self.waiting.iter().enumerate().find_map(|(i, job)| {
+            let w = Write3::read(job)?;
+            let fits = w.handle == handle && w.offset == end && w.data.len() <= room;
+            (fits && job.call.uid == first.call.uid).then_some((i, w.data.len()))
+        }) {
+            end += len as u64;
+            room -= len;
+            out.extend(self.waiting.remove(i));
+        }
+        out
+    }
+}
+
 impl Shared {
     fn enqueue(&self, job: Job) {
         let mut work = lock(&self.work);
@@ -616,36 +671,96 @@ impl Shared {
                 true => None,
                 false => work.late.iter().position(|l| l.1 == what()).map(|i| work.late.remove(i).2),
             };
+            let more = work.continuations(&job);
             let since = Instant::now();
-            work.running = Some(Running { call, peer: job.peer, since, put_off: false });
+            let senders = std::iter::once(&job).chain(&more);
+            work.running = Some(Running {
+                since,
+                senders: senders
+                    .map(|j| Sender { call: j.call, peer: j.peer.clone(), put_off: false })
+                    .collect(),
+            });
             self.work_changed.notify_all();
             drop(work);
 
-            let reply = known.map(|mut r| {
-                r[..4].copy_from_slice(&call.xid.to_be_bytes());
-                r
-            });
-            let reply = reply.unwrap_or_else(|| {
-                // Without an answer macOS would wait and then drop the disk.
-                catch_unwind(AssertUnwindSafe(|| self.call(&call, &job.record)))
-                    .unwrap_or_else(|_| {
-                        log(format_args!("request {} crashed", call.proc));
-                        call.failure(status::IO)
-                    })
-            });
+            let replies = match known {
+                Some(mut reply) => {
+                    reply[..4].copy_from_slice(&call.xid.to_be_bytes());
+                    vec![reply]
+                }
+                None => self.joined(&job, &more).unwrap_or_else(|| {
+                    std::iter::once(&job).chain(&more).map(|j| self.answer(j)).collect()
+                }),
+            };
             if since.elapsed() >= PATIENCE {
                 log(format_args!("request {} took {:?}", call.proc, since.elapsed()));
             }
             let mut work = lock(&self.work);
             let Some(running) = work.running.take() else { continue };
-            if !running.put_off {
+            if call.once() && running.senders[0].put_off {
+                work.late.push((Instant::now(), what(), replies[0].clone()));
+            }
+            if running.senders.iter().any(|s| !s.put_off) {
                 work.last_sign = Instant::now();
-                drop(work);
-                send(&running.peer, &reply);
-            } else if call.once() {
-                work.late.push((Instant::now(), what(), reply));
+            }
+            drop(work);
+            for (sender, reply) in running.senders.iter().zip(&replies) {
+                if !sender.put_off {
+                    send(&sender.peer, reply);
+                }
             }
         }
+    }
+
+    fn answer(&self, job: &Job) -> Vec<u8> {
+        // Without an answer macOS would wait and then drop the disk.
+        catch_unwind(AssertUnwindSafe(|| self.call(&job.call, &job.record))).unwrap_or_else(|_| {
+            log(format_args!("request {} crashed", job.call.proc));
+            job.call.failure(status::IO)
+        })
+    }
+
+    /// Writes that continue each other as a single one, which spares the drive
+    /// most of the bookkeeping. None if there is nothing to join, or if it
+    /// fails: one by one, each gets its own answer.
+    fn joined(&self, first: &Job, more: &[Job]) -> Option<Vec<Vec<u8>>> {
+        if more.is_empty() {
+            return None;
+        }
+        let writes: Vec<Write3> =
+            std::iter::once(first).chain(more).map(Write3::read).collect::<Option<_>>()?;
+        let data: Vec<u8> = writes.iter().flat_map(|w| w.data).copied().collect();
+        let mut args = Output::default();
+        args.opaque(writes[0].handle).u64(writes[0].offset);
+        args.u32(data.len() as u32).u32(0).opaque(&data);
+        let whole = Job {
+            call: Call { args: 0, ..first.call },
+            record: args.0,
+            peer: first.peer.clone(),
+        };
+        let reply = self.answer(&whole);
+        // status, attributes before (size, two times) and after, count, mode,
+        // verifier
+        const BEFORE: usize = 32;
+        const AFTER: usize = BEFORE + 24 + 4;
+        if reply.len() != AFTER + 84 + 16 || reply[24..28] != [0; 4] {
+            return None;
+        }
+        let calls = std::iter::once(first).chain(more).map(|j| j.call);
+        let replies = calls.zip(&writes).enumerate().map(|(i, (call, w))| {
+            let mut r = reply.clone();
+            r[..4].copy_from_slice(&call.xid.to_be_bytes());
+            let count = r.len() - 16;
+            r[count..count + 4].copy_from_slice(&(w.data.len() as u32).to_be_bytes());
+            if i > 0 {
+                // As if they had come one after the other. Otherwise macOS
+                // believes that someone else changed the file in between.
+                r.copy_within(AFTER + 20..AFTER + 28, BEFORE);
+                r.copy_within(AFTER + 68..AFTER + 84, BEFORE + 8);
+            }
+            r
+        });
+        Some(replies.collect())
     }
 
     /// Keeps up the conversation while the drive does not answer.
@@ -656,13 +771,15 @@ impl Shared {
             if work.last_sign.elapsed() < PATIENCE {
                 continue;
             }
-            let running = work.running.as_mut().filter(|r| {
-                !r.put_off && r.call.is_nfs() && r.since.elapsed() >= PATIENCE
-            });
-            let (peer, reply) = if let Some(r) = running {
-                log(format_args!("the drive is slow: request {} put off", r.call.proc));
-                r.put_off = true;
-                (r.peer.clone(), r.call.failure(status::LATER))
+            let running = work
+                .running
+                .as_mut()
+                .filter(|r| r.since.elapsed() >= PATIENCE)
+                .and_then(|r| r.senders.iter_mut().find(|s| !s.put_off && s.call.is_nfs()));
+            let (peer, reply) = if let Some(s) = running {
+                log(format_args!("the drive is slow: request {} put off", s.call.proc));
+                s.put_off = true;
+                (s.peer.clone(), s.call.failure(status::LATER))
             } else if let Some(i) = work.waiting.iter().position(|j| j.call.is_nfs()) {
                 let Some(job) = work.waiting.remove(i) else { continue };
                 (job.peer, job.call.failure(status::LATER))
