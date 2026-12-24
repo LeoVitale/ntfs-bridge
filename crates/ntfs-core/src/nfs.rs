@@ -729,7 +729,7 @@ impl Shared {
         }
         let writes: Vec<Write3> =
             std::iter::once(first).chain(more).map(Write3::read).collect::<Option<_>>()?;
-        let data: Vec<u8> = writes.iter().flat_map(|w| w.data).copied().collect();
+        let data = writes.iter().map(|w| w.data).collect::<Vec<_>>().concat();
         let mut args = Output::default();
         args.opaque(writes[0].handle).u64(writes[0].offset);
         args.u32(data.len() as u32).u32(0).opaque(&data);
