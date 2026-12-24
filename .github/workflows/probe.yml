@@ -1,9 +1,9 @@
 name: Probe
-on: { push: { branches: [probe8], paths: [".github/workflows/probe.yml"] } }
+on: { push: { branches: [probe9], paths: [".github/workflows/probe.yml"] } }
 permissions: { contents: read, statuses: write }
 jobs:
   probe:
-    strategy: { fail-fast: false, matrix: { v: [old, new], n: [1, 2] } }
+    strategy: { fail-fast: false, matrix: { v: [old, new], n: [1, 2, 3] } }
     name: ${{ matrix.v }}-${{ matrix.n }}
     runs-on: macos-latest
     timeout-minutes: 8
@@ -13,7 +13,9 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: Swatinem/rust-cache@v2
       - if: matrix.v == 'old'
-        run: git checkout origin/main -- crates/ntfs-core/src
+        run: |
+          git checkout origin/main -- crates/ntfs-core/src && python3 -c "
+          p='crates/ntfs-core/src/mount.rs'; m=open(p).read(); k='    let result = mount(server.port()'; m=m.replace(k,'    let _ = std::fs::write(\"/tmp/port\", server.port().to_string());'+chr(10)+k,1); open(p,'w').write(m)"
       - run: cargo build -p ntfs-core --example disk_check
       - run: |
           mkdir /tmp/x; tar -xzf xpg.tgz -C /tmp/x
