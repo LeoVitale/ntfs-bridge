@@ -98,6 +98,14 @@ jobs:
           id=${disk#/dev/}
           sudo chown "$USER" "/dev/$id" "/dev/r$id"
           target/debug/examples/disk_check unplug "$id" -
+      - name: Copy over a gigabyte in Finder while the disk stops for a minute
+        run: |
+          set -euo pipefail
+          tar -xzf crates/ntfs-core/tests/fixtures/ntfs-24g.img.tgz -C "$RUNNER_TEMP"
+          disk=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage "$RUNNER_TEMP/big.img" | awk 'NR==1 {print $1}')
+          id=${disk#/dev/}
+          sudo chown "$USER" "/dev/$id" "/dev/r$id"
+          target/debug/examples/disk_check stall "$id" -
       - uses: actions/upload-artifact@v7
         with: { name: disk-mac, path: disk.vhd, retention-days: 3 }
 
