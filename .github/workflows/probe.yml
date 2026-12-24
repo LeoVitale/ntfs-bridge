@@ -3,7 +3,7 @@ on: { push: { branches: [probe11], paths: [".github/workflows/probe.yml"] } }
 permissions: { contents: read, statuses: write }
 jobs:
   probe:
-    strategy: { fail-fast: false, matrix: { include: [{io: 32768, n: 1}, {io: 65536, n: 1}, {io: 131072, n: 1}, {io: 131072, n: 2}, {io: 1048576, n: 1}] } }
+    strategy: { fail-fast: false, matrix: { include: [{io: 1048576, n: 2}, {io: 65536, n: 1}, {io: 131072, n: 1}, {io: 131072, n: 2}, {io: 1048576, n: 1}] } }
     name: ${{ matrix.io }}-${{ matrix.n }}
     runs-on: macos-latest
     timeout-minutes: 8
@@ -22,3 +22,4 @@ jobs:
           sudo chown "$USER" "/dev/$id" "/dev/r$id"
           ( target/release/examples/disk_check finder "$id" x > /tmp/out.txt 2>&1 < /dev/null; echo "exit $? panicked" >> /tmp/out.txt ) &
           bash watch.sh "${{ matrix.io }}-${{ matrix.n }}" 210
+# x
