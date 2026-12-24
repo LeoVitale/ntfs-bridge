@@ -141,7 +141,7 @@ fn stall(mut v: Box<dyn Volume>) {
     });
     std::thread::sleep(std::time::Duration::from_millis(1500));
     // The processes behind an attached image, which then answers nothing.
-    let signal = |s: &str| run("sudo", &["pkill", s, "-f", "diskimages"]);
+    let signal = |s: &str| run("sudo", &["pkill", s, "diskimages-help"]);
     println!("stopped: {}", signal("-STOP"));
     std::thread::sleep(std::time::Duration::from_secs(55));
     let finished = copy.is_finished();
