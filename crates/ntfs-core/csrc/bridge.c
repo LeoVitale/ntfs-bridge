@@ -61,14 +61,29 @@ struct bdev {
 	char *bounce;
 	char *lines;
 	s64 *tags; /* line number on the device plus one, 0 if unused */
-	int lost;  /* the device answered that it is no longer there */
+	int lost;  /* the device is no longer there, or given up on */
+	int failed_writes; /* in a row */
 };
+
+/*
+ * A drive whose controller has hung refuses everything until it loses power.
+ * Asking on and on does not help it, so after this many refusals we stop.
+ * Reads do not count: one bad spot must not hide the other files.
+ */
+#define MAX_FAILED_WRITES 3
 
 #define BDEV(dev) ((struct bdev *)(dev)->d_private)
 
 static void note_error(struct bdev *b)
 {
 	if (errno == ENXIO || errno == ENODEV)
+		b->lost = 1;
+}
+
+static void note_failed_write(struct bdev *b)
+{
+	note_error(b);
+	if (++b->failed_writes >= MAX_FAILED_WRITES)
 		b->lost = 1;
 }
 
@@ -96,13 +111,17 @@ static int full_pwrite(struct bdev *b, const char *buf, s64 count, s64 off)
 {
 	s64 done = 0;
 
+	if (b->lost) {
+		errno = ENXIO;
+		return -1;
+	}
 	while (done < count) {
 		ssize_t n = pwrite(b->fd, buf + done, count - done,
 				   off + done);
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
-			note_error(b);
+			note_failed_write(b);
 			return -1;
 		}
 		if (!n) {
@@ -111,6 +130,7 @@ static int full_pwrite(struct bdev *b, const char *buf, s64 count, s64 off)
 		}
 		done += n;
 	}
+	b->failed_writes = 0;
 	return 0;
 }
 
@@ -277,6 +297,10 @@ static int bdev_sync(struct ntfs_device *dev)
 
 	if (NDevReadOnly(dev))
 		return 0;
+	if (BDEV(dev)->lost) {
+		errno = ENXIO;
+		return -1;
+	}
 #ifdef __APPLE__
 	ret = ioctl(fd, DKIOCSYNCHRONIZECACHE);
 	if (ret && errno == ENOTTY)
@@ -288,7 +312,7 @@ static int bdev_sync(struct ntfs_device *dev)
 	ret = fsync(fd);
 #endif
 	if (ret)
-		note_error(BDEV(dev));
+		note_failed_write(BDEV(dev));
 	else
 		NDevClearDirty(dev);
 	return ret;
