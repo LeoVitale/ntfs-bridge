@@ -133,13 +133,6 @@ fn a_drive_without_a_cache_is_fine() {
     assert!(!fx.reopened().read_only);
 }
 
-/// Where a file of one piece lies on the drive.
-fn place_of(fx: &Fixture, data: &[u8]) -> u64 {
-    let image = fs::read(&fx.image).unwrap();
-    let at = (0..image.len() - data.len()).step_by(4096).find(|&i| image[i..].starts_with(data));
-    at.expect("in one piece") as u64
-}
-
 /// Reading ahead finds a bad spot long before anyone asks for it. Everything
 /// around it can still be read, down to the sector.
 #[test]
@@ -153,7 +146,7 @@ fn a_bad_spot_among_good_ones() {
     let f = v.create(root, "a.bin", Kind::File).unwrap();
     v.write_at(f, 0, &data).unwrap();
     v.commit().unwrap();
-    let start = place_of(&fx, &data);
+    let start = fx.place_of(&data);
     *drive.bad.lock().unwrap() = Some(start + BAD..start + BAD + 512);
     v.forget_cache();
 

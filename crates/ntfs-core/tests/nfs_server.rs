@@ -640,6 +640,53 @@ fn writes_sent_ahead_all_arrive() {
     fx.verify();
 }
 
+/// Of two writes that are joined, one has to be on the drive when it is
+/// answered. Then both have to, and both are told so.
+#[test]
+fn joined_writes_are_as_safe_as_the_safest() {
+    const LEN: usize = 100_000;
+    let fx = Fixture::new();
+    let (s, mut c, root) = serve(&fx);
+    for (seed, modes) in [(1, [UNSTABLE, FILE_SYNC]), (3, [FILE_SYNC, UNSTABLE])] {
+        let data = pattern(2 * LEN, seed);
+        // They are joined if both arrive before the server looks at the first,
+        // which can take longer on a busy computer.
+        let joined = [50, 200, 800, 2000].iter().any(|&pause| {
+            let f = c.create(&root, &format!("{seed} {pause}")).unwrap();
+            let stalled = s.stall();
+            let mut sent = vec![c.post(100_003, 1, &[opaque(&f)])]; // keeps it busy
+            for (part, mode) in data.chunks(LEN).zip(modes) {
+                let offset = if sent.len() == 1 { 0 } else { LEN as u64 };
+                let offset = offset.to_be_bytes().to_vec();
+                let args = [opaque(&f), offset, num(LEN as u32), num(mode), opaque(part)];
+                sent.push(c.post(100_003, 7, &args));
+            }
+            std::thread::sleep(Duration::from_millis(pause));
+            drop(stalled);
+            let mut replies = sent.iter().map(|xid| {
+                let mut a = c.receive();
+                assert_eq!(a.u32(), *xid);
+                a.1 += 20;
+                assert_eq!(a.u32(), 0);
+                a
+            });
+            replies.next();
+            let said: Vec<u32> = replies
+                .map(|mut a| {
+                    a.wcc();
+                    assert_eq!(a.u32(), LEN as u32);
+                    a.u32()
+                })
+                .collect();
+            assert!(modes.iter().zip(&said).all(|(asked, said)| said >= asked), "{modes:?}: {said:?}");
+            said == [FILE_SYNC; 2]
+        });
+        assert!(joined, "{modes:?}");
+        fx.place_of(&data);
+    }
+    s.stop().unwrap();
+}
+
 /// In 0.2.3 it was asked again every 250 ms while the copy went on.
 #[test]
 fn a_refused_flush_stops_the_copy() {

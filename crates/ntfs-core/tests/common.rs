@@ -87,6 +87,13 @@ impl Fixture {
         u64::from_le_bytes(cluster) * 4096
     }
 
+    /// Where a file of one piece lies on the drive.
+    pub fn place_of(&self, data: &[u8]) -> u64 {
+        let image = fs::read(&self.image).unwrap();
+        let mut places = (0..image.len() - data.len()).step_by(4096);
+        places.find(|&i| image[i..].starts_with(data)).expect("in one piece") as u64
+    }
+
     /// As the drive would open after being pulled out right now.
     pub fn reopened(&self) -> VolumeInfo {
         self.try_open(OpenMode::Auto).unwrap().info().unwrap()
