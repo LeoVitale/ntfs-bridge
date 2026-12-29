@@ -44,11 +44,14 @@ crates/ntfs-core/    Motor: trait Volume e suas duas implementações
   disso o cabo sair, a energia faltar ou o Mac travar, os últimos 5 segundos podem se perder, mesmo que o Finder já
   mostre a cópia como pronta. Se só o app fechar de repente, os arquivos que o Finder terminou de copiar ficam no
   drive. Ejete antes de tirar o cabo: ao ejetar, o app grava na hora o que falta.
-- O que já estava salvo continua no drive. Mas, se o corte acontecer enquanto uma pasta muda, alguns nomes dela podem
-  sumir da lista, e um arquivo recém-renomeado pode não abrir, até o Windows fazer a verificação.
+- O que já estava salvo continua no drive, com uma exceção: um arquivo que estava crescendo na hora do corte pode
+  perder o que já tinha, se for menor que 1 KB ou terminar em um trecho nunca gravado, e se o drive tiver gravado fora
+  de ordem. Além disso, se o corte acontecer enquanto uma pasta muda, alguns nomes dela podem sumir da lista, e um
+  arquivo recém-renomeado pode não abrir, até o Windows fazer a verificação.
 - Se o drive se recusar a salvar o que já recebeu, o app para de usá-lo na mesma hora, até ele ser aberto de novo, e
-  avisa que os últimos arquivos podem estar incompletos. O drive continua com a marca "sujo". Se isso acontecer ao ejetar
-  pelo Finder, o Finder já terá mostrado o drive como ejetado: o aviso aparece só na janela do app.
+  avisa que os últimos arquivos podem estar incompletos. O drive continua com a marca "sujo". Se isso acontecer enquanto
+  só o Finder usa o drive, a janela do app aparece sozinha com o aviso e o nome do drive. Ao ejetar pelo Finder, vale o
+  aviso do app, porque o Finder já terá mostrado o drive como ejetado.
 - No Mac, um drive só abre em um NTFS Bridge por vez, mesmo com duas contas de usuário em uso.
 - Drives que o Windows não fechou direito (hibernação, inicialização rápida) abrem somente para leitura.
 - O app não roda como administrador. No Mac, quem pede a senha e abre o disco é o `authopen`, da Apple.
