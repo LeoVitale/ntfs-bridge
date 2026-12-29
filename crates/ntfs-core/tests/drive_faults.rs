@@ -139,19 +139,8 @@ fn a_drive_of_an_odd_size() {
     let image = fs::OpenOptions::new().write(true).open(&fx.image).unwrap();
     image.write_all_at(&(clusters * 8).to_le_bytes(), 0x28).unwrap();
     image.set_len(size).unwrap();
-    // What is cut off is not free: the last bits of the bitmap, whose record is
-    // the seventh. Its attribute 0x80 says where it is.
-    let record = &fs::read(&fx.image).unwrap()[fx.mft() as usize + 6 * 1024..][..1024];
-    let word = |at: usize| u16::from_le_bytes(record[at..at + 2].try_into().unwrap()) as usize;
-    let mut at = word(20);
-    while record[at] != 0x80 {
-        at += word(at + 4);
-    }
-    let run = &record[at + word(at + 32)..];
-    let (length, place) = ((run[0] & 15) as usize, (run[0] >> 4) as usize);
-    let mut cluster = [0; 8];
-    cluster[..place].copy_from_slice(&run[1 + length..][..place]);
-    let last = u64::from_le_bytes(cluster) * 4096 + clusters / 8;
+    // What is cut off is not free: the last bits of the bitmap.
+    let last = fx.bitmap() + clusters / 8;
     image.write_all_at(&[0xffu8 << (clusters % 8)], last).unwrap();
     assert_ne!(size % 16384, 0);
 

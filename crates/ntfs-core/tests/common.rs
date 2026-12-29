@@ -60,6 +60,25 @@ impl Fixture {
         cluster * u64::from_le_bytes(boot[0x30..0x38].try_into().unwrap())
     }
 
+    /// Where the bitmap of clusters starts. Its record is the seventh, and
+    /// attribute 0x80 there says where it is.
+    pub fn bitmap(&self) -> u64 {
+        use std::os::unix::fs::FileExt;
+        let mut record = [0; 1024];
+        let at = self.mft() + 6 * record.len() as u64;
+        File::open(&self.image).unwrap().read_exact_at(&mut record, at).unwrap();
+        let word = |at: usize| u16::from_le_bytes([record[at], record[at + 1]]) as usize;
+        let mut at = word(20);
+        while record[at] != 0x80 {
+            at += word(at + 4);
+        }
+        let run = &record[at + word(at + 32)..];
+        let (length, place) = ((run[0] & 15) as usize, (run[0] >> 4) as usize);
+        let mut cluster = [0; 8];
+        cluster[..place].copy_from_slice(&run[1 + length..][..place]);
+        u64::from_le_bytes(cluster) * 4096
+    }
+
     /// As the drive would open after being pulled out right now.
     pub fn reopened(&self) -> VolumeInfo {
         self.try_open(OpenMode::Auto).unwrap().info().unwrap()

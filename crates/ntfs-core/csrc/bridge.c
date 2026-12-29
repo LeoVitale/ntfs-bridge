@@ -155,7 +155,8 @@ static s64 write_bitmap(struct bdev *b, const u8 *buf, s64 count, s64 off,
 		if (blocks_write(b->blocks, now, n, off + done, 0) != n)
 			return -1;
 		first = lcn + done * 8;
-		for (i = 0; i < n * 8; i++) {
+		/* Behind the last cluster the bits may say anything. */
+		for (i = 0; i < n * 8 && first + i < b->vol->nr_clusters; i++) {
 			u8 mask = 1 << i % 8;
 			int was = old[i / 8] & mask, is = buf[done + i / 8] & mask;
 
