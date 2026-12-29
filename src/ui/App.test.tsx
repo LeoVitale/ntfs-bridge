@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { FakeGateway } from "../services/fake";
 import { createAppStore } from "../state/store";
 import { App, type Listen } from "./App";
@@ -112,6 +112,42 @@ it("keeps the drive open when another program is using it", async () => {
   await user.click(screen.getByRole("button", { name: "Ejetar Viagem" }));
   expect(await screen.findByText(/Outro programa está usando o drive/)).toBeInTheDocument();
   expect(screen.getByRole("listbox")).toBeInTheDocument();
+});
+
+it("keeps the warnings about files until each is closed", async () => {
+  const { user, store, window } = await opened();
+  act(() => {
+    window().driveLost({ drive: "d2", name: "Backup" });
+    window().driveLost({ drive: "d1", name: "Viagem" });
+  });
+  vi.useFakeTimers();
+  act(() => store.getState().notify("ok", "Drive ejetado."));
+  act(() => void vi.advanceTimersByTime(60_000));
+  vi.useRealTimers();
+  expect(screen.queryByText("Drive ejetado.")).toBeNull();
+  expect(screen.getByText(/“Backup” parou de responder/)).toBeInTheDocument();
+  await user.click(screen.getAllByRole("button", { name: "Fechar aviso" })[0]!);
+  expect(screen.queryByText(/“Backup”/)).toBeNull();
+  expect(screen.getByText(/“Viagem” parou de responder/)).toBeInTheDocument();
+});
+
+it("says why it did not quit, not that the drive it closed is gone", async () => {
+  const { gateway, window: app } = await opened();
+  const focus = () => act(async () => void window.dispatchEvent(new Event("focus")));
+  gateway.open.clear();
+  act(() => app().closeBlocked({ why: "in_use", drive: "d2", name: "Backup", closed: ["d1"] }));
+  await focus();
+  expect(screen.getByText(/está usando o drive “Backup”.*antes de sair/)).toBeInTheDocument();
+  expect(screen.queryByText(/desconectado/)).toBeNull();
+});
+
+it("keeps the warning about files when the app does not quit", async () => {
+  const { gateway, window: app } = await opened();
+  gateway.open.clear();
+  act(() => app().closeBlocked({ why: "unsaved", drive: "d1", name: "Viagem", closed: [] }));
+  await act(async () => void window.dispatchEvent(new Event("focus")));
+  expect(screen.getByText(/“Viagem” parou de responder/)).toBeInTheDocument();
+  expect(screen.queryByText(/desconectado/)).toBeNull();
 });
 
 it("offers no way around a hibernated Windows", async () => {

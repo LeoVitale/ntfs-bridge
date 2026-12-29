@@ -7,6 +7,7 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::NonNull;
+use std::time::Duration;
 use unicode_normalization::UnicodeNormalization;
 
 #[path = "nodes.rs"]
@@ -14,7 +15,7 @@ mod nodes;
 pub use nodes::{Node, Ref, Ticks};
 
 #[repr(C)]
-struct NbVol {
+pub(crate) struct NbVol {
     _private: [u8; 0],
 }
 
@@ -41,18 +42,25 @@ const E_UNCLEAN: c_int = -10001;
 const E_HIBERNATED: c_int = -10002;
 const E_REPARSE: c_int = -10003;
 const E_BADNAME: c_int = -10004;
+const E_UNSAVED: c_int = -10005;
+
+/// What `nb_state` says of a drive that is still there.
+const ALIVE: c_int = 0;
+const GONE: c_int = 1;
 
 type DirCb = extern "C" fn(*mut c_void, *const c_char, *const NbStat) -> c_int;
 type SinkCb = extern "C" fn(*mut c_void, *const c_void, usize) -> c_int;
 type SourceCb = extern "C" fn(*mut c_void, *mut c_void, usize) -> i64;
 
 extern "C" {
+    static nb_max_held: c_int;
     fn nb_open(fd: c_int, flags: c_int, out: *mut *mut NbVol) -> c_int;
     fn nb_close(v: *mut NbVol) -> c_int;
-    fn nb_alive(v: *mut NbVol) -> c_int;
+    fn nb_state(v: *mut NbVol) -> c_int;
     fn nb_volume_info(v: *mut NbVol, info: *mut NbInfo) -> c_int;
     fn nb_begin(v: *mut NbVol) -> c_int;
     fn nb_commit(v: *mut NbVol) -> c_int;
+    fn nb_write_back(v: *mut NbVol) -> c_int;
     fn nb_lookup(v: *mut NbVol, path: *const c_char, st: *mut NbStat) -> c_int;
     fn nb_list(v: *mut NbVol, path: *const c_char, cb: DirCb, ctx: *mut c_void) -> c_int;
     fn nb_read(v: *mut NbVol, path: *const c_char, cb: SinkCb, ctx: *mut c_void) -> c_int;
@@ -69,6 +77,11 @@ extern "C" {
     fn nb_remove(v: *mut NbVol, path: *const c_char) -> c_int;
 }
 
+/// No change is held in memory for longer than this.
+pub(crate) fn max_held() -> Duration {
+    Duration::from_secs(unsafe { nb_max_held } as u64)
+}
+
 fn check(ret: c_int) -> Result<()> {
     match ret {
         0 => Ok(()),
@@ -76,10 +89,17 @@ fn check(ret: c_int) -> Result<()> {
         E_HIBERNATED => Err(Error::new("hibernated", "Windows still holds cached metadata")),
         E_REPARSE => Err(Error::new("special_file", "reparse point")),
         E_BADNAME => Err(Error::new("bad_name", "name not allowed on Windows")),
+        E_UNSAVED => Err(unsaved()),
         e if -e == libc::ESTALE => Err(Error::new("stale", "the file no longer exists")),
+        // How the library sums up any failed save. No other program is involved.
+        e if -e == libc::EBUSY => Err(Error::new("io", "a change could not be saved")),
         e if -e == libc::EINVAL => Err(Error::new("not_ntfs", "invalid argument or not NTFS")),
         e => Err(std::io::Error::from_raw_os_error(-e).into()),
     }
+}
+
+fn unsaved() -> Error {
+    Error::new("unsaved", "the drive failed before everything was saved")
 }
 
 /// macOS file pickers hand out decomposed names ("e" + accent). Windows
@@ -114,6 +134,8 @@ fn entry(name: String, st: &NbStat) -> Entry {
 pub struct RawVolume {
     vol: NonNull<NbVol>,
     reason: Option<&'static str>,
+    /// Let go of only once the drive is closed.
+    hold: Option<Box<dyn Send>>,
 }
 
 // The handle is only used through &mut self, so by one thread at a time.
@@ -151,15 +173,45 @@ impl RawVolume {
         let mut out = std::ptr::null_mut();
         check(unsafe { nb_open(fd.into_raw_fd(), flags, &mut out) })?;
         let vol = NonNull::new(out).ok_or_else(|| Error::new("io", "no volume"))?;
-        Ok(Self { vol, reason })
+        Ok(Self { vol, reason, hold: None })
     }
 
-    /// False once a read or write found the drive gone.
-    pub fn is_connected(&mut self) -> bool {
-        unsafe { nb_alive(self.ptr()) != 0 }
+    /// Keeps something for as long as the drive is open.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn holding(self, what: impl Send + 'static) -> Self {
+        let mut this = self;
+        this.hold = Some(Box::new(what));
+        this
     }
 
-    fn ptr(&mut self) -> *mut NbVol {
+    /// Why the drive was given up on: `disconnected`, or `unsaved` if it had
+    /// accepted changes that may be missing now. It stays that way until the
+    /// volume is opened again.
+    pub fn loss(&self) -> Option<Error> {
+        match unsafe { nb_state(self.ptr()) } {
+            ALIVE => None,
+            GONE => Some(Error::new("disconnected", "the drive is gone")),
+            _ => Some(unsaved()),
+        }
+    }
+
+    /// Hands all changes to the drive, which may still keep them in its own
+    /// cache until the next `begin` or `commit`.
+    pub fn write_back(&mut self) -> Result<()> {
+        self.check(unsafe { nb_write_back(self.ptr()) })
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.loss().is_none()
+    }
+
+    /// Once the drive is lost every failure has that one cause, whatever the
+    /// library made of it.
+    fn check(&self, ret: c_int) -> Result<()> {
+        check(ret).map_err(|e| self.loss().unwrap_or(e))
+    }
+
+    pub(crate) fn ptr(&self) -> *mut NbVol {
         self.vol.as_ptr()
     }
 }
@@ -224,8 +276,12 @@ extern "C" fn on_fill(ctx: *mut c_void, buf: *mut c_void, cap: usize) -> i64 {
 
 impl Volume for RawVolume {
     fn info(&mut self) -> Result<VolumeInfo> {
+        // Asking takes no access to the drive, so it would succeed.
+        if let Some(e) = self.loss() {
+            return Err(e);
+        }
         let mut info = NbInfo { total: 0, free: 0, readonly: 0, label: [0; 512] };
-        check(unsafe { nb_volume_info(self.ptr(), &mut info) })?;
+        self.check(unsafe { nb_volume_info(self.ptr(), &mut info) })?;
         let label = unsafe { CStr::from_ptr(info.label.as_ptr()) };
         Ok(VolumeInfo {
             label: label.to_string_lossy().into_owned(),
@@ -245,14 +301,14 @@ impl Volume for RawVolume {
             let c = composed(path)?;
             ret = unsafe { nb_lookup(self.ptr(), c.as_ptr(), &mut st) };
         }
-        check(ret)?;
+        self.check(ret)?;
         Ok(entry(path.rsplit('/').next().unwrap_or("").to_owned(), &st))
     }
 
     fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
         let c = as_is(path)?;
         let mut out: Vec<Entry> = Vec::new();
-        check(unsafe { nb_list(self.ptr(), c.as_ptr(), on_entry, (&mut out as *mut Vec<Entry>).cast()) })?;
+        self.check(unsafe { nb_list(self.ptr(), c.as_ptr(), on_entry, (&mut out as *mut Vec<Entry>).cast()) })?;
         Ok(out)
     }
 
@@ -262,13 +318,13 @@ impl Volume for RawVolume {
         let ret = unsafe { nb_read(self.ptr(), c.as_ptr(), on_data, (&mut ctx as *mut SinkCtx).cast()) };
         match ctx.error {
             Some(e) => Err(e),
-            None => check(ret),
+            None => self.check(ret),
         }
     }
 
     fn mkdir(&mut self, path: &str) -> Result<()> {
         let c = new_path(path)?;
-        check(unsafe { nb_mkdir(self.ptr(), c.as_ptr()) })
+        self.check(unsafe { nb_mkdir(self.ptr(), c.as_ptr()) })
     }
 
     fn write_new(&mut self, path: &str, size: u64, modified_ms: i64, source: &mut dyn Read)
@@ -287,32 +343,34 @@ impl Volume for RawVolume {
         };
         match ctx.error {
             Some(e) => Err(e),
-            None => check(ret),
+            None => self.check(ret),
         }
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<()> {
         let (from, to) = (as_is(from)?, new_path(to)?);
-        check(unsafe { nb_rename(self.ptr(), from.as_ptr(), to.as_ptr()) })
+        self.check(unsafe { nb_rename(self.ptr(), from.as_ptr(), to.as_ptr()) })
     }
 
     fn remove(&mut self, path: &str) -> Result<()> {
         let c = as_is(path)?;
-        check(unsafe { nb_remove(self.ptr(), c.as_ptr()) })
+        self.check(unsafe { nb_remove(self.ptr(), c.as_ptr()) })
     }
 
     fn begin(&mut self) -> Result<()> {
-        check(unsafe { nb_begin(self.ptr()) })
+        self.check(unsafe { nb_begin(self.ptr()) })
     }
 
     fn commit(&mut self) -> Result<()> {
-        check(unsafe { nb_commit(self.ptr()) })
+        self.check(unsafe { nb_commit(self.ptr()) })
     }
 
-    fn close(self: Box<Self>) -> Result<()> {
-        let vol = self.vol;
+    fn close(mut self: Box<Self>) -> Result<()> {
+        let (vol, hold) = (self.vol, self.hold.take());
         std::mem::forget(*self);
-        check(unsafe { nb_close(vol.as_ptr()) })
+        let closed = check(unsafe { nb_close(vol.as_ptr()) });
+        drop(hold);
+        closed
     }
 }
 

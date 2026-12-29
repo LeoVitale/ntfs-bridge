@@ -8,14 +8,10 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#ifdef __APPLE__
-#include <sys/disk.h>
-#else
-#include <linux/fs.h>
-#endif
 
 #include "types.h"
 #include "attrib.h"
+#include "bitmap.h"
 #include "cache.h"
 #include "device.h"
 #include "dir.h"
@@ -23,19 +19,23 @@
 #include "layout.h"
 #include "logging.h"
 #include "misc.h"
+#include "mst.h"
 #include "ntfstime.h"
+#include "runlist.h"
+#include "security.h"
 #include "unistr.h"
 #include "volume.h"
 
+#include "blocks.h"
 #include "bridge.h"
 
 #define IO_CHUNK (1024 * 1024)
-#define MEM_ALIGN 4096
 #define DIR_FLAG 0x10u /* FILE_ATTRIBUTE_DIRECTORY */
 
 struct nb_vol {
 	ntfs_volume *vol;
 	int keep_dirty; /* volume was already dirty: only chkdsk may clear it */
+	int marked;     /* dirty mark is on the device, and out of its cache */
 };
 
 static int neg_errno(void)
@@ -44,238 +44,150 @@ static int neg_errno(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* Block device layer: raw macOS devices only take whole sectors.      */
+/* The device as the library wants it. blocks.c does the work.         */
 
-/*
- * Raw devices have no system cache, and the library reads the same folder
- * indexes and file records over and over. Small reads go through this one.
- * Every write passes here too, so it is never out of date.
- */
-#define LINE_SIZE 16384
-#define LINES 2048
+struct run {
+	s64 lcn, count;
+};
+#define MAX_GONE 65536
+#define MAX_TAKEN 64
 
 struct bdev {
-	int fd;
+	struct blocks *blocks;
 	s64 pos;
-	s64 align;
-	char *bounce;
-	char *lines;
-	s64 *tags; /* line number on the device plus one, 0 if unused */
-	int lost;  /* the device is no longer there, or given up on */
-	int failed_writes; /* in a row */
+	int mounting;
+	/* The file being written, to tell its contents from the records and
+	 * indexes that the library writes on the way. */
+	const ntfs_attr *file;
+
+	/*
+	 * Clusters given up since the last flush. Until the device is sure to
+	 * know that they were, nothing else may be put there: a power cut would
+	 * bring a deleted file back with the contents of another. So the bitmap
+	 * goes on saying that they are in use.
+	 */
+	ntfs_volume *vol; /* NULL until mounted */
+	struct run *gone;
+	int ngone;
+	s64 gone_clusters;
+	s64 gone_before; /* the change being made */
+	int gone_full;
+	int releasing;
+
+	/* Clusters taken by the change being made. Something is put there at
+	 * once, so the last few places are enough. */
+	struct run taken[MAX_TAKEN];
+	int ntaken;
 };
 
-/*
- * A drive whose controller has hung refuses everything until it loses power.
- * Asking on and on does not help it, so after this many refusals we stop.
- * Reads do not count: one bad spot must not hide the other files.
- */
-#define MAX_FAILED_WRITES 3
-
 #define BDEV(dev) ((struct bdev *)(dev)->d_private)
+#define BLOCKS(vol) (BDEV((vol)->dev)->blocks)
 
-static void note_error(struct bdev *b)
+/* Contents of a file, or anything in a place that was free until now: nothing
+ * on the device points there yet, so it goes first. */
+static int goes_first(const struct bdev *b, s64 off)
 {
-	if (errno == ENXIO || errno == ENODEV)
-		b->lost = 1;
-}
+	const runlist_element *r = b->file ? b->file->rl : NULL;
+	s64 lcn;
+	int i;
 
-static void note_failed_write(struct bdev *b)
-{
-	note_error(b);
-	if (++b->failed_writes >= MAX_FAILED_WRITES)
-		b->lost = 1;
-}
-
-static s64 full_pread(struct bdev *b, char *buf, s64 count, s64 off)
-{
-	s64 done = 0;
-
-	while (done < count) {
-		ssize_t n = pread(b->fd, buf + done, count - done,
-				  off + done);
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			note_error(b);
-			return -1;
-		}
-		if (!n)
-			break;
-		done += n;
-	}
-	return done;
-}
-
-static int full_pwrite(struct bdev *b, const char *buf, s64 count, s64 off)
-{
-	s64 done = 0;
-
-	if (b->lost) {
-		errno = ENXIO;
-		return -1;
-	}
-	while (done < count) {
-		ssize_t n = pwrite(b->fd, buf + done, count - done,
-				   off + done);
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			note_failed_write(b);
-			return -1;
-		}
-		if (!n) {
-			errno = EIO;
-			return -1;
-		}
-		done += n;
-	}
-	b->failed_writes = 0;
+	if (!b->vol)
+		return 0;
+	lcn = off >> b->vol->cluster_size_bits;
+	for (; r && r->length; r++)
+		if (r->lcn >= 0 && lcn >= r->lcn && lcn < r->lcn + r->length)
+			return 1;
+	for (i = 0; i < b->ntaken && i < MAX_TAKEN; i++)
+		if (lcn >= b->taken[i].lcn &&
+		    lcn < b->taken[i].lcn + b->taken[i].count)
+			return 1;
 	return 0;
-}
-
-/* Returns -1 unless the whole range could be served. */
-static int cached_pread(struct bdev *b, char *buf, s64 count, s64 off)
-{
-	while (count > 0) {
-		s64 line = off / LINE_SIZE;
-		s64 skip = off % LINE_SIZE;
-		s64 n = LINE_SIZE - skip;
-		char *data = b->lines + (line % LINES) * LINE_SIZE;
-		s64 *tag = &b->tags[line % LINES];
-
-		if (*tag != line + 1) {
-			*tag = 0;
-			/* fails at the very end of odd sized devices */
-			if (full_pread(b, data, LINE_SIZE,
-				       line * LINE_SIZE) != LINE_SIZE)
-				return -1;
-			*tag = line + 1;
-		}
-		if (n > count)
-			n = count;
-		memcpy(buf, data + skip, n);
-		buf += n;
-		off += n;
-		count -= n;
-	}
-	return 0;
-}
-
-/* After a write; without data the range is forgotten instead. */
-static void cache_update(struct bdev *b, const char *buf, s64 count, s64 off)
-{
-	while (count > 0) {
-		s64 line = off / LINE_SIZE;
-		s64 skip = off % LINE_SIZE;
-		s64 n = LINE_SIZE - skip;
-
-		if (n > count)
-			n = count;
-		if (b->tags[line % LINES] == line + 1) {
-			if (buf)
-				memcpy(b->lines + (line % LINES) * LINE_SIZE +
-				       skip, buf, n);
-			else
-				b->tags[line % LINES] = 0;
-		}
-		if (buf)
-			buf += n;
-		off += n;
-		count -= n;
-	}
 }
 
 static s64 bdev_pread(struct ntfs_device *dev, void *buf, s64 count, s64 off)
 {
-	struct bdev *b = BDEV(dev);
-	s64 done = 0;
-
-	if (count < 0 || off < 0) {
-		errno = EINVAL;
-		return -1;
-	}
-	if (count <= 4 * LINE_SIZE && !cached_pread(b, buf, count, off))
-		return count;
-	while (done < count) {
-		s64 at = off + done;
-		s64 skip = at % b->align;
-		s64 want = count - done;
-		s64 span, got;
-
-		if (want > IO_CHUNK - skip)
-			want = IO_CHUNK - skip;
-		span = (skip + want + b->align - 1) / b->align * b->align;
-		got = full_pread(b, b->bounce, span, at - skip);
-		if (got < 0)
-			return done ? done : -1;
-		got -= skip;
-		if (got <= 0)
-			break;
-		if (got > want)
-			got = want;
-		memcpy((char *)buf + done, b->bounce + skip, got);
-		done += got;
-		if (got < want)
-			break;
-	}
-	return done;
+	return blocks_read(BDEV(dev)->blocks, buf, count, off);
 }
 
-static int read_sector(struct bdev *b, char *buf, s64 off)
+/* The cluster that the first bit here stands for, -1 if this is not in the
+ * bitmap of clusters. */
+static s64 in_bitmap(const ntfs_volume *vol, s64 off)
 {
-	if (!cached_pread(b, buf, b->align, off))
-		return 0;
-	return full_pread(b, buf, b->align, off) == b->align ? 0 : -1;
+	const runlist_element *r = vol->lcnbmp_na ? vol->lcnbmp_na->rl : NULL;
+	int bits = vol->cluster_size_bits;
+	s64 lcn = off >> bits;
+
+	for (; r && r->length; r++)
+		if (r->lcn >= 0 && lcn >= r->lcn && lcn < r->lcn + r->length)
+			return (off + ((r->vcn - r->lcn) << bits)) * 8;
+	return -1;
+}
+
+/* Adds a cluster to a list, which starts over when it is full. */
+static void add(struct run *runs, int *n, int max, s64 lcn)
+{
+	struct run *last = *n ? &runs[(*n - 1) % max] : NULL;
+
+	if (last && last->lcn + last->count == lcn) {
+		last->count++;
+	} else {
+		runs[*n % max].lcn = lcn;
+		runs[(*n)++ % max].count = 1;
+	}
+}
+
+static s64 write_bitmap(struct bdev *b, const u8 *buf, s64 count, s64 off,
+			s64 lcn)
+{
+	u8 old[1024], now[1024];
+	s64 done, n, i, first;
+	int room;
+
+	for (done = 0; done < count; done += n) {
+		n = count - done < (s64)sizeof(old) ? count - done
+						    : (s64)sizeof(old);
+		if (blocks_read(b->blocks, old, n, off + done) != n)
+			return -1;
+		/* a byte has four runs at most */
+		room = b->ngone + n * 4 <= MAX_GONE;
+		b->gone_full |= !room;
+		for (i = 0; i < n; i++)
+			now[i] = buf[done + i] | (room ? old[i] : 0);
+		if (blocks_write(b->blocks, now, n, off + done, 0) != n)
+			return -1;
+		first = lcn + done * 8;
+		/* Behind the last cluster the bits may say anything. */
+		for (i = 0; i < n * 8 && first + i < b->vol->nr_clusters; i++) {
+			u8 mask = 1 << i % 8;
+			int was = old[i / 8] & mask, is = buf[done + i / 8] & mask;
+
+			if (old[i / 8] == buf[done + i / 8]) {
+				i |= 7;
+			} else if (room && was && !is) {
+				add(b->gone, &b->ngone, MAX_GONE, first + i);
+				b->gone_clusters++;
+			} else if (!was && is) {
+				add(b->taken, &b->ntaken, MAX_TAKEN, first + i);
+			}
+		}
+	}
+	return count;
 }
 
 static s64 bdev_pwrite(struct ntfs_device *dev, const void *buf, s64 count,
 		       s64 off)
 {
 	struct bdev *b = BDEV(dev);
-	s64 done = 0;
+	s64 lcn;
 
 	if (NDevReadOnly(dev)) {
 		errno = EROFS;
 		return -1;
 	}
-	if (count < 0 || off < 0) {
-		errno = EINVAL;
-		return -1;
-	}
 	NDevSetDirty(dev);
-	while (done < count) {
-		s64 at = off + done;
-		s64 skip = at % b->align;
-		s64 want = count - done;
-		s64 span, tail;
-
-		if (want > IO_CHUNK - skip)
-			want = IO_CHUNK - skip;
-		span = (skip + want + b->align - 1) / b->align * b->align;
-		tail = span - b->align;
-		/* keep the neighbours of a partly written sector */
-		if (skip && read_sector(b, b->bounce, at - skip))
-			goto short_read;
-		if ((skip + want) % b->align && (tail || !skip) &&
-		    read_sector(b, b->bounce + tail, at - skip + tail))
-			goto short_read;
-		memcpy(b->bounce + skip, (const char *)buf + done, want);
-		if (full_pwrite(b, b->bounce, span, at - skip)) {
-			int err = errno;
-
-			cache_update(b, NULL, span, at - skip);
-			errno = err;
-			return done ? done : -1;
-		}
-		cache_update(b, b->bounce, span, at - skip);
-		done += want;
-	}
-	return done;
-short_read:
-	if (!errno)
-		errno = EIO;
-	return done ? done : -1;
+	if (b->vol && !b->releasing && (lcn = in_bitmap(b->vol, off)) >= 0)
+		return write_bitmap(b, buf, count, off, lcn);
+	return blocks_write(b->blocks, buf, count, off, goes_first(b, off));
 }
 
 static int bdev_open(struct ntfs_device *dev, int flags)
@@ -292,33 +204,16 @@ static int bdev_open(struct ntfs_device *dev, int flags)
 
 static int bdev_sync(struct ntfs_device *dev)
 {
-	int fd = BDEV(dev)->fd;
-	int ret;
-
-	if (NDevReadOnly(dev))
+	/* If mounting fails, nothing is to be written. nb_open decides. */
+	if (NDevReadOnly(dev) || BDEV(dev)->mounting)
 		return 0;
-	if (BDEV(dev)->lost) {
-		errno = ENXIO;
+	if (blocks_flush(BDEV(dev)->blocks))
 		return -1;
-	}
-#ifdef __APPLE__
-	ret = ioctl(fd, DKIOCSYNCHRONIZECACHE);
-	if (ret && errno == ENOTTY)
-		ret = fcntl(fd, F_FULLFSYNC);
-	/* Some USB bridges have no cache to flush and say so. */
-	if (ret && (errno == ENOTSUP || errno == ENOTTY || errno == EINVAL))
-		ret = 0;
-#else
-	ret = fsync(fd);
-#endif
-	if (ret)
-		note_failed_write(BDEV(dev));
-	else
-		NDevClearDirty(dev);
-	return ret;
+	NDevClearDirty(dev);
+	return 0;
 }
 
-/* The descriptor belongs to nb_open/nb_close, not to the library. */
+/* The blocks belong to nb_open/nb_close, not to the library. */
 static int bdev_close(struct ntfs_device *dev)
 {
 	NDevClearOpen(dev);
@@ -362,13 +257,17 @@ static s64 bdev_write(struct ntfs_device *dev, const void *buf, s64 count)
 
 static int bdev_stat(struct ntfs_device *dev, struct stat *buf)
 {
-	return fstat(BDEV(dev)->fd, buf);
+	return fstat(blocks_fd(BDEV(dev)->blocks), buf);
 }
 
 static int bdev_ioctl(struct ntfs_device *dev, unsigned long request,
 		      void *argp)
 {
-	return ioctl(BDEV(dev)->fd, request, argp);
+	if (blocks_state(BDEV(dev)->blocks) != NB_ALIVE) {
+		errno = ENXIO;
+		return -1;
+	}
+	return ioctl(blocks_fd(BDEV(dev)->blocks), request, argp);
 }
 
 static struct ntfs_device_operations bdev_ops = {
@@ -384,41 +283,145 @@ static struct ntfs_device_operations bdev_ops = {
 	.ioctl = bdev_ioctl,
 };
 
-static s64 sector_size(int fd)
-{
-	struct stat st;
-
-	if (!fstat(fd, &st) && S_ISREG(st.st_mode))
-		return 512;
-#ifdef __APPLE__
-	{
-		uint32_t bs = 0;
-		if (!ioctl(fd, DKIOCGETBLOCKSIZE, &bs) && bs)
-			return bs;
-	}
-#else
-	{
-		int bs = 0;
-		if (!ioctl(fd, BLKSSZGET, &bs) && bs > 0)
-			return bs;
-	}
-#endif
-	return 4096;
-}
-
 static void bdev_destroy(struct bdev *b)
 {
-	if (!b)
-		return;
-	close(b->fd);
-	free(b->bounce);
-	free(b->lines);
-	free(b->tags);
+	blocks_close(b->blocks);
+	free(b->gone);
 	free(b);
 }
 
 /* ------------------------------------------------------------------ */
 /* Volume                                                              */
+
+/* How the volume was left the last time. */
+#define LEFT_MARKED 1 /* in use: the dirty mark is there */
+#define LEFT_TORN 2   /* in the middle of writing one of the records below */
+
+/* The first attribute of this type in a file record. NULL without one, or if it
+ * does not lie in the record: this is read before the library checks it. */
+static const ATTR_RECORD *find_attr(const char *record, s64 size,
+				    ATTR_TYPES type)
+{
+	s64 at = le16_to_cpu(((const MFT_RECORD *)record)->attrs_offset);
+
+	while (at + (s64)sizeof(ATTR_RECORD) <= size) {
+		const ATTR_RECORD *a = (const ATTR_RECORD *)(record + at);
+
+		if (a->type == AT_END || !a->length)
+			break;
+		if (a->type == type)
+			return a;
+		at += le32_to_cpu(a->length);
+	}
+	return NULL;
+}
+
+static int is_marked(const char *record, s64 size)
+{
+	const ATTR_RECORD *a = find_attr(record, size, AT_VOLUME_INFORMATION);
+	s64 value;
+
+	if (!a)
+		return 0;
+	value = (const char *)a - record + le16_to_cpu(a->value_offset);
+	return value + (s64)sizeof(VOLUME_INFORMATION) <= size &&
+	       (((const VOLUME_INFORMATION *)(record + value))->flags &
+		VOLUME_IS_DIRTY);
+}
+
+/* How long the copy of the file table is, from its own file record. 0 if that
+ * does not say. */
+static s64 length_of_copy(char *record, s64 size)
+{
+	const ATTR_RECORD *a;
+
+	if (ntfs_mst_post_read_fixup((NTFS_RECORD *)record, size) ||
+	    !ntfs_is_mft_record(((MFT_RECORD *)record)->magic))
+		return 0;
+	a = find_attr(record, size, AT_DATA);
+	return a && a->non_resident ? sle64_to_cpu(a->data_size) : 0;
+}
+
+/*
+ * The first file records exist twice, and the library refuses a volume where
+ * they differ. That is how a power cut between the two writes leaves it, and
+ * the dirty mark itself is such a record. The table is right then, as it is
+ * written first. So for the library the copy says the same, while the caller
+ * learns that the volume was not closed properly. Nothing is written here.
+ * Returns the flags above, or -1 if it could not be found out.
+ */
+static int how_it_was_left(struct blocks *b)
+{
+	NTFS_BOOT_SECTOR boot;
+	s64 cluster, record, size, table, copy, held, i;
+	char *a = NULL, *c = NULL;
+	int ret = -1;
+
+	if (blocks_read(b, &boot, sizeof(boot), 0) != sizeof(boot))
+		return -1;
+	cluster = le16_to_cpu(boot.bpb.bytes_per_sector);
+	/* Above 128 it is a negative power of two. */
+	cluster *= boot.bpb.sectors_per_cluster > 128
+			   ? (s64)1 << ((256 - boot.bpb.sectors_per_cluster) & 31)
+			   : boot.bpb.sectors_per_cluster;
+	record = boot.clusters_per_mft_record > 0
+			 ? boot.clusters_per_mft_record * cluster
+			 : (s64)1 << (-boot.clusters_per_mft_record & 31);
+	/* Nonsense is for the library to complain about. */
+	if (record < 512 || record > 65536 || (record & (record - 1)) ||
+	    __builtin_mul_overflow(sle64_to_cpu(boot.mft_lcn), cluster,
+				   &table) ||
+	    __builtin_mul_overflow(sle64_to_cpu(boot.mftmirr_lcn), cluster,
+				   &copy) ||
+	    table <= 0 || copy <= 0)
+		return 0;
+	size = cluster > 4 * record ? cluster : 4 * record;
+	if (size > FILE_first_user * record)
+		size = FILE_first_user * record;
+	/* A sector may have any size here, and only whole records will do. */
+	if (size % record)
+		return 0;
+	a = malloc(size);
+	c = malloc(size);
+	if (!a || !c || blocks_read(b, a, size, table) != size)
+		goto out;
+	/* The copy need not fill its cluster. Four records are always there. */
+	memcpy(c, a + FILE_MFTMirr * record, record);
+	held = length_of_copy(c, record);
+	if (held > 0 && held < size)
+		size = held < 4 * record ? 4 * record : held - held % record;
+	if (blocks_read(b, c, size, copy) != size)
+		goto out;
+	if (memcmp(a, c, size) && blocks_pretend(b, a, size, copy))
+		goto out;
+	ret = 0;
+	for (i = 0; i < size; i += record) {
+		MFT_RECORD *m = (MFT_RECORD *)(a + i);
+		u32 used;
+
+		ntfs_mst_post_read_fixup((NTFS_RECORD *)m, record);
+		ntfs_mst_post_read_fixup((NTFS_RECORD *)(c + i), record);
+		used = le32_to_cpu(m->bytes_in_use);
+		if (used > record || memcmp(m, c + i, used))
+			ret |= LEFT_TORN;
+	}
+	if (is_marked(a + FILE_Volume * record, record))
+		ret |= LEFT_MARKED;
+out:
+	free(a);
+	free(c);
+	return ret;
+}
+
+int ntfs_open_secure_strictly(ntfs_volume *vol);
+
+/* The library's own, renamed by build.rs, looks for this file in the root
+ * folder, which a power cut may have left half changed. Only changes need it,
+ * so everything else can still be read. */
+int ntfs_open_secure(ntfs_volume *vol)
+{
+	return ntfs_open_secure_strictly(vol) && !NVolReadOnly(vol) ? -1 : 0;
+}
 
 int nb_open(int fd, int flags, nb_vol **out)
 {
@@ -426,6 +429,7 @@ int nb_open(int fd, int flags, nb_vol **out)
 	struct bdev *b = NULL;
 	nb_vol *v = NULL;
 	ntfs_mount_flags mnt = NTFS_MNT_NONE;
+	int left;
 	int ret;
 
 	*out = NULL;
@@ -439,21 +443,20 @@ int nb_open(int fd, int flags, nb_vol **out)
 		free(v);
 		return -ENOMEM;
 	}
-	b->fd = fd;
-	b->align = sector_size(fd);
-	if (posix_memalign((void **)&b->bounce, MEM_ALIGN,
-			   IO_CHUNK + b->align)) {
-		b->bounce = NULL;
-		ret = -ENOMEM;
+	b->blocks = blocks_open(fd);
+	b->gone = malloc(MAX_GONE * sizeof(*b->gone));
+	if (!b->blocks || !b->gone) {
+		ret = neg_errno();
 		goto fail;
 	}
-	b->tags = calloc(LINES, sizeof(*b->tags));
-	/* large and untouched: takes memory only as it fills up */
-	if (posix_memalign((void **)&b->lines, MEM_ALIGN,
-			   (size_t)LINES * LINE_SIZE))
-		b->lines = NULL;
-	if (!b->tags || !b->lines) {
-		ret = -ENOMEM;
+	errno = 0;
+	left = how_it_was_left(b->blocks);
+	if (left < 0) {
+		ret = neg_errno();
+		goto fail;
+	}
+	if ((left & LEFT_TORN) && !(flags & (NB_RDONLY | NB_FORCE))) {
+		ret = NB_E_UNCLEAN;
 		goto fail;
 	}
 	dev = ntfs_device_alloc("ntfs-volume", 0, &bdev_ops, b);
@@ -466,14 +469,19 @@ int nb_open(int fd, int flags, nb_vol **out)
 	if (flags & NB_FORCE)
 		mnt |= NTFS_MNT_RECOVER;
 	errno = 0;
+	b->mounting = 1;
 	v->vol = ntfs_device_mount(dev, mnt);
 	if (!v->vol) {
 		if (errno == EPERM)
 			ret = NB_E_HIBERNATED;
 		else if (errno == EOPNOTSUPP)
 			ret = NB_E_UNCLEAN;
+		/* A folder it looks into may be half changed. Reading does not
+		 * need that one, so this is no reason to refuse everything. */
+		else if (left && !(flags & (NB_RDONLY | NB_FORCE)))
+			ret = NB_E_UNCLEAN;
 		else
-			ret = neg_errno();
+			ret = errno == ENOENT ? -EIO : neg_errno();
 		goto fail;
 	}
 	ntfs_create_lru_caches(v->vol);
@@ -481,17 +489,26 @@ int nb_open(int fd, int flags, nb_vol **out)
 		ret = neg_errno();
 		goto fail_mounted;
 	}
-	if (!(flags & NB_RDONLY) && (v->vol->flags & VOLUME_IS_DIRTY)) {
+	if (!(flags & NB_RDONLY) &&
+	    (left || (v->vol->flags & VOLUME_IS_DIRTY))) {
 		if (!(flags & NB_FORCE)) {
 			ret = NB_E_UNCLEAN;
 			goto fail_mounted;
 		}
 		v->keep_dirty = 1;
 	}
+	/* What the library tidied up on the way in. */
+	b->mounting = 0;
+	if (blocks_flush(b->blocks)) {
+		ret = neg_errno();
+		goto fail_mounted;
+	}
+	b->vol = v->vol;
 	*out = v;
 	return 0;
 
 fail_mounted:
+	blocks_give_up(b->blocks);
 	ntfs_umount(v->vol, FALSE);
 	dev = NULL; /* released by ntfs_umount */
 fail:
@@ -500,6 +517,60 @@ fail:
 	bdev_destroy(b);
 	free(v);
 	return ret;
+}
+
+/* What the library itself still holds back: sizes of its own files. */
+static int sync_own_files(ntfs_volume *vol)
+{
+	ntfs_inode *inodes[] = { vol->lcnbmp_ni, vol->mft_ni,
+				 vol->mftmirr_ni, vol->vol_ni };
+	size_t i;
+
+	for (i = 0; i < sizeof(inodes) / sizeof(inodes[0]); i++)
+		if (inodes[i] && NInoDirty(inodes[i]) &&
+		    ntfs_inode_sync(inodes[i]))
+			return neg_errno();
+	return 0;
+}
+
+/* The clusters given up are free from here on. A flush has to follow before
+ * the next change. */
+static int release(ntfs_volume *vol)
+{
+	struct bdev *b = BDEV(vol->dev);
+	int i, ret = 0;
+
+	b->releasing = 1;
+	for (i = 0; i < b->ngone && !ret; i++)
+		if (ntfs_bitmap_clear_run(vol->lcnbmp_na, b->gone[i].lcn,
+					  b->gone[i].count))
+			ret = neg_errno();
+	/* All or none, or some could be taken before they are safe. */
+	while (ret && i--)
+		ntfs_bitmap_set_run(vol->lcnbmp_na, b->gone[i].lcn,
+				    b->gone[i].count);
+	b->releasing = 0;
+	return ret;
+}
+
+/* Everything is safe afterwards. Never in the middle of a change: the drive
+ * would have half of it for as long as the rest is held. */
+static int save(ntfs_volume *vol)
+{
+	struct bdev *b = BDEV(vol->dev);
+	int ret = sync_own_files(vol);
+
+	if (!ret)
+		ret = release(vol);
+	if (ret)
+		return ret;
+	/* If this fails the drive is lost, and nothing can be put anywhere. */
+	if (vol->dev->d_ops->sync(vol->dev))
+		return neg_errno();
+	b->ngone = b->gone_full = 0;
+	b->gone_clusters = 0;
+	vol->full_zones = 0;
+	return 0;
 }
 
 int nb_close(nb_vol *v)
@@ -511,17 +582,29 @@ int nb_close(nb_vol *v)
 		return 0;
 	b = BDEV(v->vol->dev);
 	errno = 0;
-	if (ntfs_umount(v->vol, FALSE))
+	if (b->ngone)
+		ret = save(v->vol);
+	b->vol = NULL;
+	if (ntfs_umount(v->vol, FALSE) && !ret)
 		ret = neg_errno();
+	if (blocks_unsaved(b->blocks))
+		ret = NB_E_UNSAVED;
 	bdev_destroy(b);
 	free(v);
 	return ret;
 }
 
-int nb_alive(nb_vol *v)
+int nb_state(nb_vol *v)
 {
-	return !BDEV(v->vol->dev)->lost;
+	return blocks_state(BLOCKS(v->vol));
 }
+
+#ifdef NB_FAULTS
+void nb_forget_cache(nb_vol *v)
+{
+	blocks_forget(BLOCKS(v->vol));
+}
+#endif
 
 int nb_volume_info(nb_vol *v, nb_info *info)
 {
@@ -536,27 +619,28 @@ int nb_volume_info(nb_vol *v, nb_info *info)
 	return 0;
 }
 
-static int flush_metadata(ntfs_volume *vol)
-{
-	ntfs_inode *inodes[] = { vol->lcnbmp_ni, vol->mft_ni,
-				 vol->mftmirr_ni, vol->vol_ni };
-	size_t i;
-
-	for (i = 0; i < sizeof(inodes) / sizeof(inodes[0]); i++)
-		if (inodes[i] && NInoDirty(inodes[i]) &&
-		    ntfs_inode_sync(inodes[i]))
-			return neg_errno();
-	return vol->dev->d_ops->sync(vol->dev) ? neg_errno() : 0;
-}
-
+/* Nothing else is held when the mark goes out, as every change is made after
+ * it. So the mark is safe before the first of them can reach the device. */
 int nb_begin(nb_vol *v)
 {
+	struct blocks *b = BLOCKS(v->vol);
+	int idle = !blocks_unsaved(b);
+	int ret = 0;
+
 	errno = 0;
 	if (NVolReadOnly(v->vol))
 		return -EROFS;
-	if (ntfs_volume_write_flags(v->vol, v->vol->flags | VOLUME_IS_DIRTY))
-		return neg_errno();
-	return flush_metadata(v->vol);
+	if (!v->marked && ntfs_volume_write_flags(v->vol, v->vol->flags |
+							  VOLUME_IS_DIRTY))
+		ret = neg_errno();
+	if (!ret)
+		ret = save(v->vol);
+	if (!ret)
+		v->marked = 1;
+	else if (idle && blocks_gone(b))
+		/* Only the mark is missing, and nobody's change. */
+		blocks_give_up(b);
+	return ret;
 }
 
 int nb_commit(nb_vol *v)
@@ -564,12 +648,105 @@ int nb_commit(nb_vol *v)
 	int ret;
 
 	errno = 0;
-	ret = flush_metadata(v->vol);
+	ret = save(v->vol);
 	if (ret || v->keep_dirty)
 		return ret;
+	/* All is safe, and only now the mark goes. */
 	if (ntfs_volume_write_flags(v->vol, v->vol->flags & ~VOLUME_IS_DIRTY))
-		return neg_errno();
-	return flush_metadata(v->vol);
+		ret = neg_errno();
+	else
+		ret = save(v->vol);
+	if (ret)
+		/* Not to be written along with later changes. */
+		ntfs_volume_write_flags(v->vol, v->vol->flags | VOLUME_IS_DIRTY);
+	else
+		v->marked = 0;
+	return ret;
+}
+
+int nb_write_back(nb_vol *v)
+{
+	int ret;
+
+	errno = 0;
+	if (NVolReadOnly(v->vol))
+		return 0;
+	ret = sync_own_files(v->vol);
+	if (ret)
+		return ret;
+	return blocks_write_back(BLOCKS(v->vol)) ? neg_errno() : 0;
+}
+
+int nb_save(nb_vol *v)
+{
+	errno = 0;
+	return save(v->vol);
+}
+
+/* Changes by path come in groups of any length, with nobody else to save in
+ * between. */
+const int nb_max_held = 5;
+/* Kept free for what a change needs besides the contents, in bytes. */
+#define SPARE (1024 * 1024)
+
+/*
+ * Before every change that takes up to `need` bytes. The volume is in order
+ * then, so what has to go to the device soon goes now.
+ */
+static int before_change(nb_vol *v, s64 need)
+{
+	struct bdev *b = BDEV(v->vol->dev);
+	s64 room = v->vol->free_clusters - b->gone_clusters;
+	int ret = 0;
+
+	b->ntaken = 0;
+	errno = 0;
+	if (blocks_age(b->blocks) >= nb_max_held || b->gone_full ||
+	    b->ngone > MAX_GONE / 2 ||
+	    (b->ngone && room < (need + SPARE) >> v->vol->cluster_size_bits))
+		ret = save(v->vol);
+	else if (blocks_crowded(b->blocks))
+		ret = nb_write_back(v);
+	b->gone_before = b->gone_clusters;
+	return ret;
+}
+
+/*
+ * Whether to try a change once more. The library puts contents together from a
+ * few places at most, so it can run out of room while much was given up. When
+ * the change has failed all is undone and closed: the volume is in order, and
+ * a save turns that into room. Other changes take single clusters, for which
+ * SPARE is enough.
+ */
+static int found_room(nb_vol *v, int ret)
+{
+	return ret == -ENOSPC && BDEV(v->vol->dev)->gone_before && !nb_save(v);
+}
+
+/* ntfs_attr_pwrite, telling the contents from the rest. */
+static s64 write_contents(nb_vol *v, ntfs_attr *na, s64 pos, s64 count,
+			  const void *buf)
+{
+	struct bdev *b = BDEV(v->vol->dev);
+	s64 n;
+
+	b->file = na;
+	n = ntfs_attr_pwrite(na, pos, count, buf);
+	b->file = NULL;
+	return n;
+}
+
+static int finish_compressed(nb_vol *v, ntfs_attr *na)
+{
+	struct bdev *b = BDEV(v->vol->dev);
+	int ret;
+
+	if (!(na->data_flags & ATTR_COMPRESSION_MASK))
+		return 0;
+	b->file = na;
+	ret = ntfs_attr_pclose(na);
+	b->file = NULL;
+	return ret;
 }
 
 /*
@@ -962,13 +1139,15 @@ static int close_created(ntfs_inode *ni, ntfs_inode *dir)
 int nb_mkdir(nb_vol *v, const char *path)
 {
 	ntfs_inode *ni, *dir;
-	int ret = create(v, path, S_IFDIR, &ni, &dir);
+	int ret = before_change(v, 0);
 
+	if (!ret)
+		ret = create(v, path, S_IFDIR, &ni, &dir);
 	return ret ? ret : close_created(ni, dir);
 }
 
-int nb_write_new(nb_vol *v, const char *path, int64_t size_hint,
-		 int64_t mtime_ms, nb_source_cb cb, void *ctx)
+static int write_new(nb_vol *v, const char *path, s64 size_hint, s64 mtime_ms,
+		     nb_source_cb cb, void *ctx, int *asked)
 {
 	ntfs_inode *ni, *dir;
 	ntfs_attr *na = NULL;
@@ -976,7 +1155,9 @@ int nb_write_new(nb_vol *v, const char *path, int64_t size_hint,
 	s64 pos = 0;
 	int ret, cret;
 
-	ret = create(v, path, S_IFREG, &ni, &dir);
+	ret = before_change(v, size_hint);
+	if (!ret)
+		ret = create(v, path, S_IFREG, &ni, &dir);
 	if (ret)
 		return ret;
 	/*
@@ -1003,6 +1184,7 @@ int nb_write_new(nb_vol *v, const char *path, int64_t size_hint,
 		ret = neg_errno();
 		goto close;
 	}
+	*asked = 1;
 	for (;;) {
 		s64 got = cb(ctx, buf, IO_CHUNK);
 		s64 done = 0;
@@ -1017,8 +1199,8 @@ int nb_write_new(nb_vol *v, const char *path, int64_t size_hint,
 			s64 n;
 
 			errno = 0;
-			n = ntfs_attr_pwrite(na, pos + done, got - done,
-					     buf + done);
+			n = write_contents(v, na, pos + done, got - done,
+					   buf + done);
 			if (n <= 0) {
 				ret = neg_errno();
 				goto close;
@@ -1026,12 +1208,14 @@ int nb_write_new(nb_vol *v, const char *path, int64_t size_hint,
 			done += n;
 		}
 		pos += got;
+		ret = before_change(v, IO_CHUNK);
+		if (ret)
+			goto close;
 	}
 	errno = 0;
 	if (na->data_size != pos && ntfs_attr_truncate(na, pos))
 		ret = neg_errno();
-	if (!ret && (na->data_flags & ATTR_COMPRESSION_MASK) &&
-	    ntfs_attr_pclose(na))
+	if (!ret && finish_compressed(v, na))
 		ret = neg_errno();
 close:
 	free(buf);
@@ -1057,12 +1241,28 @@ undo:
 	return ret;
 }
 
+int nb_write_new(nb_vol *v, const char *path, int64_t size_hint,
+		 int64_t mtime_ms, nb_source_cb cb, void *ctx)
+{
+	int asked = 0;
+	int ret = write_new(v, path, size_hint, mtime_ms, cb, ctx, &asked);
+
+	/* The source gives everything only once. Before it is asked there is a
+	 * place for all of it. */
+	if (!asked && found_room(v, ret))
+		ret = write_new(v, path, size_hint, mtime_ms, cb, ctx, &asked);
+	return ret;
+}
+
 int nb_remove(nb_vol *v, const char *path)
 {
 	ntfs_inode *ni, *dir;
 	ntfschar *name;
 	int len, ret;
 
+	ret = before_change(v, 0);
+	if (ret)
+		return ret;
 	ni = open_path(v, path);
 	if (!ni)
 		return neg_errno();
@@ -1089,7 +1289,9 @@ int nb_rename(nb_vol *v, const char *from, const char *to)
 	ntfschar *name;
 	int len, ret;
 
-	ret = name_exists(v, to);
+	ret = before_change(v, 0);
+	if (!ret)
+		ret = name_exists(v, to);
 	if (ret)
 		return ret;
 	ni = open_path(v, from);
@@ -1306,11 +1508,10 @@ static int open_data(nb_vol *v, uint64_t ref, ntfs_inode **ni, ntfs_attr **na)
 	return ret;
 }
 
-static int close_changed(ntfs_inode *ni, ntfs_attr *na, int ret)
+static int close_changed(nb_vol *v, ntfs_inode *ni, ntfs_attr *na, int ret)
 {
 	errno = 0;
-	if ((na->data_flags & ATTR_COMPRESSION_MASK) && ntfs_attr_pclose(na) &&
-	    !ret)
+	if (finish_compressed(v, na) && !ret)
 		ret = neg_errno();
 	ntfs_attr_close(na);
 	ni->flags |= FILE_ATTR_ARCHIVE;
@@ -1348,52 +1549,67 @@ int64_t nb_pread(nb_vol *v, uint64_t ref, void *buf, size_t len, int64_t off)
 	return ret ? ret : (int64_t)done;
 }
 
-int nb_pwrite(nb_vol *v, uint64_t ref, const void *buf, size_t len,
-	      int64_t off)
+static int write_at(nb_vol *v, uint64_t ref, const void *buf, size_t len,
+		    s64 off)
 {
 	ntfs_inode *ni;
 	ntfs_attr *na;
 	size_t done = 0;
-	int ret = open_data(v, ref, &ni, &na);
+	int ret = before_change(v, len);
 
+	if (!ret)
+		ret = open_data(v, ref, &ni, &na);
 	if (ret)
 		return ret;
 	while (done < len) {
 		s64 n;
 
 		errno = 0;
-		n = ntfs_attr_pwrite(na, off + done, len - done,
-				     (const char *)buf + done);
+		n = write_contents(v, na, off + done, len - done,
+				   (const char *)buf + done);
 		if (n <= 0) {
 			ret = neg_errno();
 			break;
 		}
 		done += n;
 	}
-	return close_changed(ni, na, ret);
+	return close_changed(v, ni, na, ret);
+}
+
+int nb_pwrite(nb_vol *v, uint64_t ref, const void *buf, size_t len,
+	      int64_t off)
+{
+	int ret = write_at(v, ref, buf, len, off);
+
+	return found_room(v, ret) ? write_at(v, ref, buf, len, off) : ret;
 }
 
 int nb_truncate(nb_vol *v, uint64_t ref, int64_t size)
 {
 	ntfs_inode *ni;
 	ntfs_attr *na;
-	int ret = open_data(v, ref, &ni, &na);
+	int ret = before_change(v, size);
 
+	if (!ret)
+		ret = open_data(v, ref, &ni, &na);
 	if (ret)
 		return ret;
 	errno = 0;
 	if (na->data_size != size && ntfs_attr_truncate(na, size))
 		ret = neg_errno();
-	return close_changed(ni, na, ret);
+	return close_changed(v, ni, na, ret);
 }
 
 /* Times are in NTFS units; zero leaves one as it is. */
 int nb_set_times(nb_vol *v, uint64_t ref, int64_t modified, int64_t accessed)
 {
-	ntfs_inode *ni = open_ref(v, ref);
+	ntfs_inode *ni;
 	u64 times[3];
-	int ret = 0;
+	int ret = before_change(v, 0);
 
+	if (ret)
+		return ret;
+	ni = open_ref(v, ref);
 	if (!ni)
 		return neg_errno();
 	times[0] = sle64_to_cpu(ni->creation_time);
@@ -1414,8 +1630,10 @@ int nb_create_at(nb_vol *v, uint64_t dir, const char *mb, int is_dir,
 	ntfs_inode *dir_ni, *ni;
 	ntfschar *name;
 	int len;
-	int ret = to_name(v, mb, TRUE, &name, &len);
+	int ret = before_change(v, 0);
 
+	if (!ret)
+		ret = to_name(v, mb, TRUE, &name, &len);
 	if (ret)
 		return ret;
 	ret = open_dir_ref(v, dir, &dir_ni);
@@ -1442,9 +1660,11 @@ int nb_remove_at(nb_vol *v, uint64_t dir, const char *mb)
 	ntfschar *name;
 	u64 ref;
 	int len;
-	int ret = to_name(v, mb, FALSE, &name, &len);
+	int ret = before_change(v, 0);
 
 	if (ret)
+		return ret;
+	if (to_name(v, mb, FALSE, &name, &len))
 		return -ENOENT;
 	ret = open_dir_ref(v, dir, &dir_ni);
 	if (ret)
@@ -1476,8 +1696,10 @@ int nb_move_at(nb_vol *v, uint64_t from_dir, const char *from, uint64_t to_dir,
 	ntfschar *name;
 	uint64_t ref;
 	int len;
-	int ret = nb_child(v, from_dir, from, &ref);
+	int ret = before_change(v, 0);
 
+	if (!ret)
+		ret = nb_child(v, from_dir, from, &ref);
 	if (ret)
 		return ret;
 	ret = to_name(v, to, TRUE, &name, &len);

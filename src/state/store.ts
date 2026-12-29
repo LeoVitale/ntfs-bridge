@@ -3,7 +3,7 @@ import { joinPath, parentPath, type Sort, type SortKey } from "../domain/entries
 import { explain, toAppError } from "../domain/errors";
 import { plural } from "../domain/format";
 import type { Drive, Entry, OnConflict, Progress, VolumeInfo } from "../domain/types";
-import type { Gateway, OnProgress } from "../services/gateway";
+import type { CloseBlocked, Gateway, LostDrive, OnProgress } from "../services/gateway";
 
 export type TransferKind = "toDrive" | "toComputer" | "delete";
 
@@ -25,6 +25,11 @@ export interface Notice {
   text: string;
 }
 
+/** Files on this drive may be incomplete. */
+export interface Warning extends Notice {
+  drive: string;
+}
+
 export interface State {
   drives: Drive[] | null;
   driveId: string | null;
@@ -39,7 +44,10 @@ export interface State {
   showHidden: boolean;
   transfer: Transfer | null;
   conflict: Conflict | null;
+  /** The latest one takes the place of the one before. */
   notice: Notice | null;
+  /** Each stays until the person closes it. */
+  warnings: Warning[];
 
   refreshDrives(): Promise<void>;
   openDrive(id: string, forceWrite?: boolean): Promise<void>;
@@ -61,8 +69,11 @@ export interface State {
   answerConflict(choice: OnConflict | null): Promise<void>;
   eject(id: string): Promise<void>;
   reveal(): Promise<void>;
+  driveLost(lost: LostDrive): void;
+  closeBlocked(blocked: CloseBlocked): void;
   notify(tone: Notice["tone"], text: string): void;
-  dismissNotice(): void;
+  /** Closes a notice or a warning. */
+  dismiss(id: number): void;
 }
 
 export type Store = StoreApi<State>;
@@ -78,28 +89,63 @@ const closed = {
   openError: null,
 };
 
+const LOST = ["disconnected", "not_open", "unsaved"];
+
 export function createAppStore(gateway: Gateway, now: () => number = Date.now): Store {
   let noticeId = 0;
   // Answers that arrive after the person moved on are dropped.
   let visit = 0;
+  // A failed save may reach us through a command, the event, or both. These
+  // drives were already reported since they were last opened.
+  const told = new Set<string>();
+  // As last listed: one that was pulled out is not in the list any more.
+  const names = new Map<string, string>();
 
   return createStore<State>()((set, get) => {
-    const fail = (e: unknown) => {
-      const error = toAppError(e);
-      if (error.code === "cancelled") return;
-      if (error.code === "disconnected" || error.code === "not_open") lose();
-      get().notify("error", explain(error));
-    };
-
-    const lose = () => {
-      const id = get().driveId;
-      if (!id) return;
+    /** Closes the view, if it shows this drive. */
+    const leave = (id: string) => {
+      if (get().driveId !== id) return;
       visit++;
       set(closed);
-      void gateway.forgetDrive(id).catch(() => {});
+    };
+
+    const warn = (drive: string) => {
+      leave(drive);
+      if (told.has(drive)) return;
+      told.add(drive);
+      const text = explain({ code: "unsaved", detail: "" }, names.get(drive));
+      const warning: Warning = { id: ++noticeId, tone: "error", text, drive };
+      const others = get().warnings.filter((w) => w.drive !== drive || w.text !== text);
+      set({ warnings: [...others, warning] });
+    };
+
+    /** `id` is the drive it happened on, which may not be the one on screen. */
+    const fail = async (e: unknown, id?: string) => {
+      const error = toAppError(e);
+      if (error.code === "cancelled") return;
+      if (id && LOST.includes(error.code)) {
+        if (error.code === "unsaved") warn(id);
+        else leave(id);
+        // Letting go of it may be what shows that files are incomplete.
+        await gateway.forgetDrive(id).catch((e) => toAppError(e).code === "unsaved" && warn(id));
+        if (told.has(id)) return;
+      }
+      get().notify("error", explain(error, id && names.get(id)));
+    };
+
+    /** The person moved on, and nothing is missing on the drive they left. */
+    const stale = (mine: number, e: unknown) => mine !== visit && toAppError(e).code !== "unsaved";
+
+    /** What a dialog shows, unless it goes away together with the drive. */
+    const refused = async (e: unknown, id: string): Promise<string | null> => {
+      const error = toAppError(e);
+      if (!LOST.includes(error.code)) return explain(error);
+      await fail(e, id);
+      return null;
     };
 
     const run = async (
+      id: string,
       kind: TransferKind,
       work: (onProgress: OnProgress) => Promise<void>,
       retry?: (choice: OnConflict) => Promise<void>,
@@ -122,7 +168,7 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
         } else if (error.code === "cancelled") {
           get().notify("ok", kind === "delete" ? "Exclusão interrompida" : "Cópia cancelada");
         } else {
-          fail(e);
+          await fail(e, id);
         }
       } finally {
         set({ transfer: null });
@@ -138,20 +184,21 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
       transfer: null,
       conflict: null,
       notice: null,
+      warnings: [],
 
       async refreshDrives() {
         try {
           const drives = await gateway.listDrives();
+          drives.forEach((d) => names.set(d.id, d.name));
           set({ drives });
           const { driveId, transfer, opening } = get();
           if (driveId && !transfer && !opening && !drives.some((d) => d.id === driveId)) {
-            lose();
-            get().notify("error", explain({ code: "disconnected", detail: "" }));
+            await fail({ code: "disconnected", detail: "" }, driveId);
           }
         } catch (e) {
           if (get().drives === null) {
             set({ drives: [] });
-            fail(e);
+            await fail(e);
           }
         }
       },
@@ -159,13 +206,15 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
       async openDrive(id, forceWrite = false) {
         if (get().transfer) return;
         const mine = ++visit;
+        told.delete(id);
         set({ ...closed, driveId: id, opening: true });
         try {
           await gateway.openDrive(id, forceWrite);
           const { info, entries } = await gateway.listFolder(id, "/");
           if (mine === visit) set({ info, entries, opening: false });
         } catch (e) {
-          if (mine === visit) set({ opening: false, openError: explain(toAppError(e)) });
+          if (toAppError(e).code === "unsaved") await fail(e, id);
+          else if (mine === visit) set({ opening: false, openError: explain(toAppError(e)) });
         }
       },
 
@@ -177,7 +226,7 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
           const { info, entries } = await gateway.listFolder(driveId, path);
           if (mine === visit) set({ info, entries, path, selected: new Set(), query: "" });
         } catch (e) {
-          if (mine === visit) fail(e);
+          if (!stale(mine, e)) await fail(e, driveId);
         }
       },
 
@@ -200,10 +249,10 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
           const keep = select ?? [...get().selected];
           set({ info, entries, selected: new Set(keep.filter((n) => names.has(n))) });
         } catch (e) {
-          if (mine !== visit) return;
+          if (stale(mine, e)) return;
           // The folder itself may be gone.
           if (toAppError(e).code === "not_found" && path !== "/") await get().openFolder("/");
-          else fail(e);
+          else await fail(e, driveId);
         }
       },
 
@@ -221,7 +270,7 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
           await reload([name]);
           return null;
         } catch (e) {
-          return explain(toAppError(e));
+          return refused(e, driveId);
         }
       },
 
@@ -233,7 +282,7 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
           await reload([to]);
           return null;
         } catch (e) {
-          return explain(toAppError(e));
+          return refused(e, driveId);
         }
       },
 
@@ -242,7 +291,7 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
           const sources = await gateway.pick(what);
           if (sources.length) await get().copyToDrive(sources);
         } catch (e) {
-          fail(e);
+          await fail(e);
         }
       },
 
@@ -251,6 +300,7 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
         if (!driveId || !info) return;
         if (info.readOnly) return fail({ code: "read_only", detail: "" });
         const ok = await run(
+          driveId,
           "toDrive",
           (p) => gateway.copyToDrive(driveId, sources, path, onConflict, p),
           (choice) => get().copyToDrive(sources, choice),
@@ -267,13 +317,13 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
         try {
           [folder] = await gateway.pick("destination");
         } catch (e) {
-          fail(e);
+          await fail(e);
         }
         if (!folder) return;
         const target = folder;
         const sources = [...selected].map((n) => joinPath(path, n));
         const copy = async (choice: OnConflict): Promise<void> => {
-          const ok = await run("toComputer", (p) => gateway.copyToComputer(driveId, sources, target, choice, p), copy);
+          const ok = await run(driveId, "toComputer", (p) => gateway.copyToComputer(driveId, sources, target, choice, p), copy);
           if (ok)
             get().notify("ok", `${plural(sources.length, "item copiado", "itens copiados")} para o computador`);
         };
@@ -284,7 +334,7 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
         const { driveId, path, selected } = get();
         if (!driveId || !selected.size) return;
         const paths = [...selected].map((n) => joinPath(path, n));
-        const ok = await run("delete", (p) => gateway.deleteEntries(driveId, paths, p));
+        const ok = await run(driveId, "delete", (p) => gateway.deleteEntries(driveId, paths, p));
         if (get().driveId !== driveId) return;
         await get().reload();
         if (ok) get().notify("ok", plural(paths.length, "item excluído", "itens excluídos"));
@@ -292,7 +342,7 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
 
       async cancelTransfer() {
         set((s) => (s.transfer ? { transfer: { ...s.transfer, cancelling: true } } : s));
-        await gateway.cancelTransfer().catch(fail);
+        await gateway.cancelTransfer().catch((e) => fail(e));
       },
 
       async answerConflict(choice) {
@@ -305,10 +355,7 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
         if (get().transfer) return get().notify("error", explain({ code: "transfer_running", detail: "" }));
         try {
           const done = await gateway.ejectDrive(id);
-          if (get().driveId === id) {
-            visit++;
-            set(closed);
-          }
+          leave(id);
           get().notify(
             "ok",
             done
@@ -317,22 +364,41 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
           );
         } catch (e) {
           // Still in use: nothing happened, so the drive stays open.
-          if (get().driveId === id && toAppError(e).code !== "busy") {
-            visit++;
-            set(closed);
-          }
-          fail(e);
+          if (toAppError(e).code !== "busy") leave(id);
+          await fail(e, id);
         }
         await get().refreshDrives();
       },
 
       async reveal() {
         const { driveId } = get();
-        if (driveId) await gateway.revealDrive(driveId).catch(fail);
+        if (driveId) await gateway.revealDrive(driveId).catch((e) => fail(e, driveId));
+      },
+
+      driveLost({ drive, name }) {
+        if (name) names.set(drive, name);
+        warn(drive);
+      },
+
+      closeBlocked(blocked) {
+        if (blocked.why === "copying")
+          return get().notify("error", "Há uma cópia em andamento. Espere terminar ou cancele antes de sair.");
+        const { why, drive, name, closed } = blocked;
+        // Asking for them again would only find them closed, and hide the reason.
+        closed.forEach(leave);
+        if (why === "unsaved") return get().driveLost({ drive, name });
+        get().notify(
+          "error",
+          `Outro programa está usando o drive${name && ` “${name}”`}. Feche os arquivos abertos nele antes de sair.`,
+        );
       },
 
       notify: (tone, text) => set({ notice: { id: ++noticeId, tone, text } }),
-      dismissNotice: () => set({ notice: null }),
+      dismiss: (id) =>
+        set(({ notice, warnings }) => ({
+          notice: notice?.id === id ? null : notice,
+          warnings: warnings.filter((w) => w.id !== id),
+        })),
     };
   });
 }

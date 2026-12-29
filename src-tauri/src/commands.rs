@@ -49,10 +49,15 @@ pub async fn list_drives() -> Result<Vec<Drive>> {
 }
 
 #[tauri::command]
-pub async fn open_drive(sessions: Shared<'_>, drive: String, force_write: bool) -> Result<()> {
+pub async fn open_drive(
+    app: tauri::AppHandle,
+    sessions: Shared<'_>,
+    drive: String,
+    force_write: bool,
+) -> Result<()> {
     let s = sessions.inner().clone();
     let mode = if force_write { OpenMode::ForceWrite } else { OpenMode::Auto };
-    blocking(move || s.open(&drive, mode)).await
+    blocking(move || s.open(&drive, mode, move |lost| crate::drive_lost(&app, lost))).await
 }
 
 #[tauri::command]
@@ -143,7 +148,6 @@ pub async fn eject_drive(sessions: Shared<'_>, drive: String) -> Result<bool> {
     .await
 }
 
-/// The drive was pulled out: let go of it without expecting an answer.
 /// Opens the drive in Finder or Explorer.
 #[tauri::command]
 pub async fn reveal_drive(sessions: Shared<'_>, drive: String) -> Result<()> {
@@ -158,12 +162,14 @@ pub async fn reveal_drive(sessions: Shared<'_>, drive: String) -> Result<()> {
     .await
 }
 
+/// The drive was pulled out: let go of it. Fails only if files may be
+/// incomplete.
 #[tauri::command]
 pub async fn forget_drive(sessions: Shared<'_>, drive: String) -> Result<()> {
     let s = sessions.inner().clone();
-    blocking(move || {
-        let _ = s.close(&drive);
-        Ok(())
+    blocking(move || match s.close(&drive) {
+        Err(e) if e.code == "unsaved" => Err(e),
+        _ => Ok(()),
     })
     .await
 }

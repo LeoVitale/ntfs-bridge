@@ -175,7 +175,7 @@ form .dialog-actions { margin-top: 10px; }
 .conflict-names { margin-bottom: 12px; }
 .conflict-names li { padding: 2px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.notice-area { position: fixed; z-index: 20; right: 20px; bottom: 20px; max-width: min(420px, calc(100vw - 40px)); }
+.notice-area { position: fixed; z-index: 20; right: 20px; bottom: 20px; display: grid; justify-items: end; gap: 10px; max-width: min(420px, calc(100vw - 40px)); }
 .notice { display: flex; align-items: center; gap: 10px; padding: 9px 9px 9px 16px; border-radius: 10px; color: light-dark(#ffffff, #12181b); background: light-dark(#17262b, #e8efef); box-shadow: 0 10px 30px rgb(5 20 26 / 0.3); animation: arrive 0.22s ease-out; }
 .notice[data-tone="error"] { background: light-dark(#8f1d16, #ffb4ac); color: light-dark(#ffffff, #3b0a06); }
 .notice .icon-button { color: inherit; opacity: 0.8; }

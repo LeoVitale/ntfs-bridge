@@ -1,3 +1,4 @@
+use crate::claim::claim;
 use crate::fd_passing::receive_fd;
 use crate::mount::show_in_finder;
 use crate::{Drive, Error, OpenMode, RawVolume, Result, Volume};
@@ -6,6 +7,7 @@ use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 fn diskutil(args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("/usr/sbin/diskutil").args(args).output()?;
@@ -97,29 +99,47 @@ fn valid_id(id: &str) -> bool {
     digits(parts.next()) && parts.all(|p| digits(Some(p)))
 }
 
-pub fn open_drive(id: &str, mode: OpenMode) -> Result<Box<dyn Volume>> {
+/// `left` runs if the drive goes away without the app asking for it: Ok after
+/// an eject in Finder, `disconnected`, or `unsaved` if changes may be missing.
+pub fn open_drive(
+    id: &str,
+    mode: OpenMode,
+    left: impl FnOnce(Result<()>) + Send + 'static,
+) -> Result<Box<dyn Volume>> {
     if !valid_id(id) {
         return Err(Error::new("not_found", id));
     }
+    // Before anything else, so that a drive in use elsewhere stays untouched.
+    // Kept here too, until macOS has it back if this fails.
+    let claim = Arc::new(claim(id)?);
     // macOS mounts NTFS read-only by itself. It has to let go first.
     let mounted = !text(&diskutil_plist(&["info", "-plist", id])?, "MountPoint").is_empty();
     if mounted {
         diskutil(&["unmount", id])?;
     }
     let device = format!("/dev/r{id}");
-    let opened = open_device(&device).and_then(|fd| RawVolume::open(fd, mode));
+    let opened = open_device(&device)
+        .and_then(|fd| RawVolume::open(fd, mode))
+        .map(|v| v.holding(claim.clone()));
     let owned = id.to_owned();
-    // Ejected in Finder means "I am about to unplug it": power it down too.
     let connected = {
         let id = id.to_owned();
         // An unanswered question is no reason to take the drive away.
         move || diskutil_plist(&["list", "-plist"]).map_or(true, |l| candidates(&l).contains(&id))
     };
-    let ejected = move || drop(eject(&owned));
-    match opened.and_then(|v| show_in_finder(v, connected, ejected)) {
+    let left = move |how: Result<()>| {
+        // Ejected in Finder means "I am about to unplug it": power it down too.
+        // One that just failed is better left alone.
+        if how.is_ok() {
+            let _ = eject(&owned);
+        }
+        left(how);
+    };
+    match opened.and_then(|v| show_in_finder(v, connected, left)) {
         Ok(v) => Ok(v),
         Err(e) => {
-            if mounted {
+            // One that just failed is better left alone.
+            if mounted && !matches!(e.code, "disconnected" | "unsaved") {
                 hand_back(id);
             }
             Err(e)
@@ -164,6 +184,8 @@ pub fn eject(id: &str) -> Result<bool> {
     if !valid_id(id) {
         return Err(Error::new("not_found", id));
     }
+    // Another program may still have changes to save on it.
+    let _claim = claim(id)?;
     diskutil(&["eject", id]).map(|_| true)
 }
 

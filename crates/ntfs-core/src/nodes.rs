@@ -48,6 +48,7 @@ extern "C" {
     fn nb_set_times(v: *mut NbVol, node: u64, modified: i64, accessed: i64) -> c_int;
     fn nb_create_at(v: *mut NbVol, dir: u64, name: *const c_char, is_dir: c_int, out: *mut u64)
         -> c_int;
+    fn nb_save(v: *mut NbVol) -> c_int;
     fn nb_remove_at(v: *mut NbVol, dir: u64, name: *const c_char) -> c_int;
     fn nb_move_at(
         v: *mut NbVol,
@@ -71,7 +72,7 @@ impl RawVolume {
 
     pub fn node(&mut self, node: Ref) -> Result<Node> {
         let mut n = NbNode::default();
-        check(unsafe { nb_node_get(self.ptr(), node, &mut n) })?;
+        self.check(unsafe { nb_node_get(self.ptr(), node, &mut n) })?;
         Ok(Node {
             kind: kind(n.kind),
             parent: n.parent,
@@ -91,7 +92,7 @@ impl RawVolume {
         for spelling in [name.to_owned(), name.nfc().collect(), name.nfd().collect()] {
             let c = as_is(&spelling)?;
             let mut out = 0;
-            match check(unsafe { nb_child(self.ptr(), dir, c.as_ptr(), &mut out) }) {
+            match self.check(unsafe { nb_child(self.ptr(), dir, c.as_ptr(), &mut out) }) {
                 Ok(()) => return Ok((c, out)),
                 Err(e) if e.code == "not_found" => last = e,
                 Err(e) => return Err(e),
@@ -107,7 +108,7 @@ impl RawVolume {
     pub fn children(&mut self, dir: Ref) -> Result<Vec<(String, Ref)>> {
         let mut out: Vec<(String, Ref)> = Vec::new();
         let ctx = (&mut out as *mut Vec<(String, Ref)>).cast();
-        check(unsafe { nb_children(self.ptr(), dir, on_ref, ctx) })?;
+        self.check(unsafe { nb_children(self.ptr(), dir, on_ref, ctx) })?;
         Ok(out)
     }
 
@@ -117,7 +118,7 @@ impl RawVolume {
         let offset = signed(offset)?;
         let n = unsafe { nb_pread(self.ptr(), node, buf.as_mut_ptr().cast(), len, offset) };
         if n < 0 {
-            check(n as c_int)?;
+            self.check(n as c_int)?;
         }
         buf.truncate(n as usize);
         Ok(buf)
@@ -125,18 +126,18 @@ impl RawVolume {
 
     pub fn write_at(&mut self, node: Ref, offset: u64, data: &[u8]) -> Result<()> {
         let offset = signed(offset)?;
-        check(unsafe { nb_pwrite(self.ptr(), node, data.as_ptr().cast(), data.len(), offset) })
+        self.check(unsafe { nb_pwrite(self.ptr(), node, data.as_ptr().cast(), data.len(), offset) })
     }
 
     pub fn truncate(&mut self, node: Ref, size: u64) -> Result<()> {
         let size = signed(size)?;
-        check(unsafe { nb_truncate(self.ptr(), node, size) })
+        self.check(unsafe { nb_truncate(self.ptr(), node, size) })
     }
 
     pub fn set_times(&mut self, node: Ref, modified: Option<Ticks>, accessed: Option<Ticks>)
         -> Result<()> {
         let (m, a) = (modified.unwrap_or(0), accessed.unwrap_or(0));
-        check(unsafe { nb_set_times(self.ptr(), node, m, a) })
+        self.check(unsafe { nb_set_times(self.ptr(), node, m, a) })
     }
 
     pub fn create(&mut self, dir: Ref, name: &str, kind: Kind) -> Result<Ref> {
@@ -149,18 +150,18 @@ impl RawVolume {
         let c = composed(name)?;
         let mut out = 0;
         let is_dir = (kind == Kind::Dir) as c_int;
-        check(unsafe { nb_create_at(self.ptr(), dir, c.as_ptr(), is_dir, &mut out) })?;
+        self.check(unsafe { nb_create_at(self.ptr(), dir, c.as_ptr(), is_dir, &mut out) })?;
         Ok(out)
     }
 
     /// Removes a file or an empty directory.
     pub fn unlink(&mut self, dir: Ref, name: &str) -> Result<()> {
         let (c, _) = self.find(dir, name)?;
-        check(unsafe { nb_remove_at(self.ptr(), dir, c.as_ptr()) })
+        self.check(unsafe { nb_remove_at(self.ptr(), dir, c.as_ptr()) })
     }
 
     fn move_at(&mut self, from_dir: Ref, from: &CStr, to_dir: Ref, to: &CStr) -> Result<()> {
-        check(unsafe { nb_move_at(self.ptr(), from_dir, from.as_ptr(), to_dir, to.as_ptr()) })
+        self.check(unsafe { nb_move_at(self.ptr(), from_dir, from.as_ptr(), to_dir, to.as_ptr()) })
     }
 
     /// Like rename(2): replaces a file, or an empty directory by a directory.
@@ -199,6 +200,9 @@ impl RawVolume {
         if target_is_dir && !self.children(target)?.is_empty() {
             return Err(Error::new("not_empty", to));
         }
+        // This is how programs save a document. After a power cut one of the two
+        // has to be there, so the new one is safe before the old one goes.
+        self.check(unsafe { nb_save(self.ptr()) })?;
         // Set the old one aside instead of deleting it, to undo on failure.
         let aside = self.unused_name(to_dir)?;
         self.move_at(to_dir, &old, to_dir, &aside)?;
@@ -206,7 +210,7 @@ impl RawVolume {
             self.move_at(to_dir, &aside, to_dir, &old)?;
             return Err(e);
         }
-        check(unsafe { nb_remove_at(self.ptr(), to_dir, aside.as_ptr()) })
+        self.check(unsafe { nb_remove_at(self.ptr(), to_dir, aside.as_ptr()) })
     }
 
     /// For the instant between two renames.

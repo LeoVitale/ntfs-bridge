@@ -6,6 +6,7 @@
 //! file handle carries a random token, so other programs cannot walk in.
 
 use crate::log::log;
+use crate::raw::max_held;
 use crate::{Error, Kind, Node, RawVolume, Ref, Result, Ticks, VolumeInfo};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -27,10 +28,12 @@ pub const MOUNT_IO: u32 = 128 << 10;
 const MAX_RECORD: usize = MAX_IO as usize + 4096;
 const MAX_REPLY_LISTING: usize = 256 * 1024;
 
-/// The volume is marked clean again after this long without changes, and
-/// flushed at least this often during a long copy.
+/// The volume is marked clean again after this long without changes. During a
+/// long copy it is flushed every [`max_held`].
 const QUIET: Duration = Duration::from_secs(1);
-const FLUSH_EVERY: Duration = Duration::from_secs(5);
+/// After a failed save the next try waits, twice as long each time up to this.
+/// Asking a failing drive again and again only makes it worse.
+const MAX_PAUSE: Duration = Duration::from_secs(60);
 
 /// macOS declares a server that says nothing for 5 seconds "interrupted", and
 /// soon after takes the disk away in the middle of a copy. So when a drive
@@ -85,6 +88,7 @@ impl From<Error> for Fail {
             "stale" => status::STALE,
             "too_large" => status::FBIG,
             "disconnected" => status::NXIO,
+            // "unsaved" too
             _ => status::IO,
         };
         if matches!(code, status::IO | status::NXIO) {
@@ -268,6 +272,8 @@ struct State {
     changed: bool,
     last_change: Instant,
     last_flush: Instant,
+    /// After a failed save: when, and how long to wait from then on.
+    failed_save: Option<(Instant, Duration)>,
     /// Recent directory listings, dropped whenever a name changes.
     listings: VecDeque<(Ref, Arc<Vec<Listed>>)>,
     /// Exclusive creations, to recognise a repeated request.
@@ -311,9 +317,14 @@ struct Shared {
     state: Mutex<State>,
     /// What `info` says while the drive keeps `state` busy.
     last_info: Mutex<VolumeInfo>,
+    /// Why the drive was given up on, or why it could not be closed properly.
+    failure: Mutex<Option<Error>>,
     work: Mutex<Work>,
     work_changed: Condvar,
     token: [u8; 16],
+    /// Another one means that writes not yet committed may be lost, so the
+    /// client sends them again.
+    verifier: u64,
     uid: u32,
     gid: u32,
     sealed: AtomicBool,
@@ -333,8 +344,10 @@ impl Server {
         use crate::Volume;
         let info = vol.info()?;
         let read_only = info.read_only;
-        let mut token = [0; 16];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut token)?;
+        let (mut token, mut verifier) = ([0; 16], [0; 8]);
+        let mut random = std::fs::File::open("/dev/urandom")?;
+        random.read_exact(&mut token)?;
+        random.read_exact(&mut verifier)?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         let shared = Arc::new(Shared {
@@ -345,11 +358,13 @@ impl Server {
                 changed: false,
                 last_change: Instant::now(),
                 last_flush: Instant::now(),
+                failed_save: None,
                 listings: VecDeque::new(),
                 exclusive: VecDeque::new(),
                 replies: VecDeque::new(),
             }),
             last_info: Mutex::new(info),
+            failure: Mutex::new(None),
             work: Mutex::new(Work {
                 waiting: VecDeque::new(),
                 running: None,
@@ -358,6 +373,7 @@ impl Server {
             }),
             work_changed: Condvar::new(),
             token,
+            verifier: u64::from_be_bytes(verifier),
             uid: unsafe { libc::getuid() },
             gid: unsafe { libc::getgid() },
             sealed: AtomicBool::new(false),
@@ -384,11 +400,17 @@ impl Server {
         self.shared.sealed.store(true, SeqCst);
     }
 
-    /// False once a read or write found the drive gone.
+    /// False once the drive was found gone or was given up on.
     pub fn is_connected(&self) -> bool {
-        // Busy says nothing about being gone.
-        try_lock(&self.shared.state)
-            .is_none_or(|mut s| s.vol.as_mut().is_some_and(|v| v.is_connected()))
+        self.failure().is_none()
+            // Busy says nothing about being gone.
+            && try_lock(&self.shared.state)
+                .is_none_or(|s| s.vol.as_ref().is_some_and(|v| v.is_connected()))
+    }
+
+    /// What went wrong with the drive as a whole. Still known after `stop`.
+    pub fn failure(&self) -> Option<Error> {
+        lock(&self.shared.failure).clone()
     }
 
     pub fn info(&self) -> Result<VolumeInfo> {
@@ -408,12 +430,31 @@ impl Server {
         lock(&self.shared.state)
     }
 
+    #[cfg(feature = "faults")]
+    pub fn forget_cache(&self) {
+        if let Some(v) = &mut lock(&self.shared.state).vol {
+            v.forget_cache();
+        }
+    }
+
     /// Finishes pending changes and closes the volume. Unmount first. Safe to
-    /// call twice.
+    /// call twice: a failure is reported again.
     pub fn stop(&self) -> Result<()> {
         use crate::Volume;
         let (vol, marked) = self.finish();
-        marked.and(vol.map_or(Ok(()), |v| Box::new(v).close()))
+        let closed = vol.map_or(Ok(()), |v| Box::new(v).close());
+        let mut failure = lock(&self.shared.failure);
+        for e in [closed.err(), marked.err()].into_iter().flatten() {
+            if failure.as_ref().is_none_or(|f| f.code != "unsaved") {
+                // Gone with nothing pending is harmless. After anything else
+                // the last changes may be missing, whatever the library says.
+                *failure = Some(match e.code {
+                    "disconnected" => e,
+                    _ => Error::new("unsaved", e.detail),
+                });
+            }
+        }
+        failure.clone().map_or(Ok(()), Err)
     }
 
     /// Stops serving and gives the volume back, still open.
@@ -424,13 +465,9 @@ impl Server {
     }
 
     fn finish(&self) -> (Option<RawVolume>, Result<()>) {
-        use crate::Volume;
         let mut state = lock(&self.shared.state);
-        let mut vol = state.vol.take();
-        let marked = match &mut vol {
-            Some(v) if state.changed => v.commit(),
-            _ => Ok(()),
-        };
+        let marked = state.save();
+        let vol = state.vol.take();
         drop(state);
         if !self.shared.stopping.swap(true, SeqCst) {
             for c in lock(&self.shared.connections).drain(..) {
@@ -472,6 +509,13 @@ fn accept(shared: Arc<Shared>, listener: TcpListener) {
             let ended = serve(&shared, &stream);
             if !shared.stopping.load(SeqCst) {
                 log(format_args!("macOS hung up: {ended:?}"));
+                // All we hear of an eject in Finder, and the cable may be
+                // pulled next. A failure is found again by `stop`.
+                let mut state = lock(&shared.state);
+                if let Err(e) = state.save() {
+                    log(format_args!("saving the volume failed: {} {}", e.code, e.detail));
+                }
+                shared.note_loss(&state);
             }
             let _ = stream.shutdown(Shutdown::Both);
         });
@@ -490,6 +534,7 @@ fn flush_loop(shared: Arc<Shared>) {
         if start.elapsed() >= Duration::from_secs(1) {
             log(format_args!("saving the volume took {:?}", start.elapsed()));
         }
+        shared.note_loss(&state);
     }
 }
 
@@ -598,6 +643,8 @@ fn accepted(xid: u32, code: u32) -> Output {
 struct Write3<'a> {
     handle: &'a [u8],
     offset: u64,
+    /// 0: may be held back until a COMMIT.
+    stable: u32,
     data: &'a [u8],
 }
 
@@ -609,9 +656,9 @@ impl<'a> Write3<'a> {
         let mut input = Input(&job.record[job.call.args..]);
         let mut read = || {
             let (handle, offset) = (input.opaque()?, input.u64()?);
-            let (count, _stable) = (input.u32()?, input.u32()?);
+            let (count, stable) = (input.u32()?, input.u32()?);
             let data = input.opaque()?.get(..count as usize).ok_or(Garbage)?;
-            Ok::<_, Garbage>(Self { handle, offset, data })
+            Ok::<_, Garbage>(Self { handle, offset, stable, data })
         };
         read().ok().filter(|w| !w.data.is_empty())
     }
@@ -712,6 +759,17 @@ impl Shared {
         }
     }
 
+    /// Remembers why the drive was given up on, for whoever asks later.
+    fn note_loss(&self, state: &State) {
+        if let Some(e) = state.vol.as_ref().and_then(|v| v.loss()) {
+            let mut failure = lock(&self.failure);
+            if failure.is_none() {
+                log(format_args!("the drive is left alone from now on: {}", e.code));
+                *failure = Some(e);
+            }
+        }
+    }
+
     fn answer(&self, job: &Job) -> Vec<u8> {
         // Without an answer macOS would wait and then drop the disk.
         catch_unwind(AssertUnwindSafe(|| self.call(&job.call, &job.record))).unwrap_or_else(|_| {
@@ -732,7 +790,8 @@ impl Shared {
         let data = writes.iter().map(|w| w.data).collect::<Vec<_>>().concat();
         let mut args = Output::default();
         args.opaque(writes[0].handle).u64(writes[0].offset);
-        args.u32(data.len() as u32).u32(0).opaque(&data);
+        let stable = writes.iter().map(|w| w.stable).max().unwrap_or(0);
+        args.u32(data.len() as u32).u32(stable).opaque(&data);
         let whole = Job {
             call: Call { args: 0, ..first.call },
             record: args.0,
@@ -828,6 +887,7 @@ impl Shared {
         } else {
             self.nfs(&mut state, proc, &mut input, &mut out)
         };
+        self.note_loss(&state);
         match result {
             Err(Garbage) => return accepted(xid, 4).0,
             Ok(Ok(())) => {}
@@ -972,7 +1032,7 @@ impl Shared {
                 })
             }
             7 => {
-                let (offset, count, _stable) = (input.u64()?, input.u32()?, input.u32()?);
+                let (offset, count, stable) = (input.u64()?, input.u32()?, input.u32()?);
                 let data = input.opaque()?;
                 let data = data.get(..count as usize).ok_or(Garbage)?;
                 self.node_of(handle).and_then(|node| {
@@ -983,10 +1043,11 @@ impl Shared {
                     if !data.is_empty() {
                         state.vol()?.write_at(node, offset, data)?;
                     }
+                    if stable != 0 {
+                        state.vol()?.write_back()?;
+                    }
                     self.change(state, node, Some(before), out);
-                    // Already on the device, whose cache the flush thread
-                    // empties. A local Mac disk promises the same.
-                    out.u32(count).u32(2).u64(0);
+                    out.u32(count).u32(if stable == 0 { 0 } else { 2 }).u64(self.verifier);
                     Ok(())
                 })
             }
@@ -1062,8 +1123,13 @@ impl Shared {
             }),
             21 => self.node_of(handle).and_then(|node| {
                 let n = state.vol()?.node(node)?;
+                // Now it is with the drive, whose cache the flush thread
+                // empties. A Mac's own disk promises no more for an fsync, and
+                // macOS asks for this about five times for each small file:
+                // emptying the cache every time makes a copy ten times slower.
+                state.vol()?.write_back()?;
                 self.change(state, node, Some(n), out);
-                out.u64(0);
+                out.u64(self.verifier);
                 Ok(())
             }),
             // links and devices
@@ -1288,7 +1354,13 @@ impl SetAttributes {
 
 impl State {
     fn vol(&mut self) -> Reply<&mut RawVolume> {
-        self.vol.as_mut().ok_or(Fail(status::NXIO))
+        let vol = self.vol.as_mut().ok_or(Fail(status::NXIO))?;
+        // Some answers are still known without it, and would only hide that
+        // the drive is lost.
+        match vol.loss() {
+            Some(e) => Err(e.into()),
+            None => Ok(vol),
+        }
     }
 
     /// Call before every change.
@@ -1307,12 +1379,36 @@ impl State {
     }
 
     fn flush_if_due(&mut self) -> Result<()> {
+        let Some(vol) = self.vol.as_ref().filter(|_| self.changed) else { return Ok(()) };
+        let waiting = self.failed_save.is_some_and(|(at, pause)| at.elapsed() < pause);
+        if waiting || !vol.is_connected() {
+            return Ok(());
+        }
+        let result = self.save_if_due();
+        self.failed_save = result.is_err().then(|| {
+            let pause = self.failed_save.map_or(max_held(), |(_, p)| (p * 2).min(MAX_PAUSE));
+            (Instant::now(), pause)
+        });
+        result
+    }
+
+    /// Everything is safe afterwards and the volume marked clean.
+    fn save(&mut self) -> Result<()> {
         use crate::Volume;
-        let Some(vol) = self.vol.as_mut().filter(|_| self.changed) else { return Ok(()) };
-        if self.last_change.elapsed() >= QUIET {
+        if let Some(vol) = self.vol.as_mut().filter(|_| self.changed) {
             vol.commit()?;
             self.changed = false;
-        } else if self.last_flush.elapsed() >= FLUSH_EVERY {
+        }
+        Ok(())
+    }
+
+    fn save_if_due(&mut self) -> Result<()> {
+        use crate::Volume;
+        if self.last_change.elapsed() >= QUIET {
+            return self.save();
+        }
+        let Some(vol) = &mut self.vol else { return Ok(()) };
+        if self.last_flush.elapsed() >= max_held() {
             // Still busy: write everything out, but stay marked as in use.
             vol.begin()?;
             self.last_flush = Instant::now();

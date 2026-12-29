@@ -1,7 +1,7 @@
 mod commands;
 mod session;
 
-use session::Sessions;
+use session::{Blocked, Lost, Sessions};
 use std::sync::Arc;
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
@@ -10,6 +10,13 @@ fn show_window(app: &tauri::AppHandle) {
         let _ = w.show();
         let _ = w.set_focus();
     }
+}
+
+/// Maybe only Finder was using the drive, with our window put away. It hears
+/// of the failure first, or it would ask for the drive again on coming up.
+fn drive_lost(app: &tauri::AppHandle, lost: Lost) {
+    let _ = app.emit("drive-lost", lost);
+    show_window(app);
 }
 
 /// Finder's copies run through this app, usually behind other windows, where
@@ -51,7 +58,7 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.state::<Arc<Sessions>>().is_busy() {
                     api.prevent_close();
-                    let _ = window.emit("close-blocked", "copying");
+                    let _ = window.emit("close-blocked", Blocked::Copying);
                 } else if cfg!(target_os = "macos")
                     && window.state::<Arc<Sessions>>().has_open_drives()
                 {
@@ -70,13 +77,14 @@ pub fn run() {
                 // Cmd+Q does not go through the window.
                 RunEvent::ExitRequested { api, .. } if sessions.is_busy() => {
                     api.prevent_exit();
-                    let _ = app.emit("close-blocked", "copying");
+                    let _ = app.emit("close-blocked", Blocked::Copying);
                 }
                 RunEvent::ExitRequested { api, .. } => {
-                    if sessions.release_all().is_err() {
+                    if let Err(blocked) = sessions.release_all() {
                         api.prevent_exit();
+                        // Before it comes up and asks for a drive now closed.
+                        let _ = app.emit("close-blocked", blocked);
                         show_window(app);
-                        let _ = app.emit("close-blocked", "in_use");
                     }
                 }
                 #[cfg(target_os = "macos")]

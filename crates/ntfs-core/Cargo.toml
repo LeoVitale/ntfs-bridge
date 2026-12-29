@@ -5,6 +5,11 @@ edition = "2021"
 license = "GPL-2.0-or-later"
 description = "Reads and writes NTFS volumes: native on Windows, ntfs-3g elsewhere"
 
+[features]
+# Lets a test see and refuse every access to the drive. Off in the app: only
+# the dev-dependency below, which exists for the tests, turns it on.
+faults = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 unicode-normalization = "0.1"
@@ -24,3 +29,4 @@ cc = "1"
 [dev-dependencies]
 tempfile = "3"
 flate2 = "1"
+ntfs-core = { path = ".", features = ["faults"] }

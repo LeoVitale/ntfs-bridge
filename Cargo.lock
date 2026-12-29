@@ -1752,6 +1752,7 @@ dependencies = [
  "cc",
  "flate2",
  "libc",
+ "ntfs-core",
  "plist",
  "serde",
  "tempfile",

@@ -11,6 +11,10 @@ export class FakeGateway implements Gateway {
   readOnlyReason: string | null = null;
   location: string | null = "/Users/ana/NTFS Bridge/Viagem";
   failNext: AppError | null = null;
+  /** Closed drives answer nothing. */
+  open = new Set<string>();
+  /** Refused to save what they had accepted. */
+  failed: string[] = [];
   calls: string[] = [];
   /** When set, a copy waits for finish() or cancelTransfer(). */
   hold = false;
@@ -36,9 +40,11 @@ export class FakeGateway implements Gateway {
   async openDrive(id: string, forceWrite: boolean) {
     this.step(`open ${id}${forceWrite ? " force" : ""}`);
     if (forceWrite) this.readOnlyReason = null;
+    this.open.add(id);
   }
-  async listFolder(_: string, path: string) {
+  async listFolder(id: string, path: string) {
     this.step(`list ${path}`);
+    if (!this.open.has(id)) throw failure("not_open", id);
     const prefix = path === "/" ? "/" : `${path}/`;
     const entries = [...this.files]
       .filter(([p]) => p.startsWith(prefix) && !p.slice(prefix.length).includes("/"))
@@ -90,6 +96,8 @@ export class FakeGateway implements Gateway {
     this.abort();
   }
   async ejectDrive(id: string) {
+    // After any other failure it is closed all the same.
+    if (this.failNext?.code !== "busy") this.open.delete(id);
     this.step(`eject ${id}`);
     this.drives = this.drives.filter((d) => d.id !== id);
     return true;
@@ -99,6 +107,7 @@ export class FakeGateway implements Gateway {
   }
   async forgetDrive(id: string) {
     this.calls.push(`forget ${id}`);
+    if (this.open.delete(id) && this.failed.includes(id)) throw failure("unsaved");
   }
   async pick() {
     return this.picks;

@@ -5,6 +5,7 @@ import { createAppStore, type Store } from "./store";
 let gateway: FakeGateway;
 let store: Store;
 const state = () => store.getState();
+const warnings = () => state().warnings.map((w) => w.text);
 
 beforeEach(async () => {
   gateway = new FakeGateway().add("/Docs", "dir").add("/Docs/a.txt").add("/b.txt");
@@ -30,6 +31,32 @@ describe("drive lifecycle", () => {
     expect(state().driveId).toBeNull();
     expect(state().notice?.text).toContain("desconectado");
     expect(gateway.calls).toContain("forget d1");
+  });
+
+  it("says that files may be incomplete when the drive failed under Finder", async () => {
+    gateway.open.delete("d1");
+    state().driveLost({ drive: "d1", name: "Viagem" });
+    expect(state().driveId).toBeNull();
+    expect(warnings()).toEqual([expect.stringMatching(/“Viagem”.*incompletos/)]);
+    // and it can be opened again
+    await state().openDrive("d1");
+    expect(state().entries).toHaveLength(2);
+  });
+
+  it("says so too when the failed drive is no longer there", async () => {
+    gateway.drives = [];
+    gateway.failed = ["d1"];
+    await state().refreshDrives();
+    expect(state().driveId).toBeNull();
+    expect(warnings()).toEqual([expect.stringMatching(/“Viagem”.*incompletos/)]);
+    expect(state().notice).toBeNull();
+  });
+
+  it("does not report a drive as ejected if not everything was saved", async () => {
+    gateway.failNext = failure("unsaved");
+    await state().eject("d1");
+    expect(state().driveId).toBeNull();
+    expect(warnings()).toEqual([expect.stringMatching(/“Viagem”.*incompletos/)]);
   });
 
   it("notices a disconnect in the middle of a copy", async () => {
@@ -69,6 +96,118 @@ describe("drive lifecycle", () => {
     release();
     await late;
     expect(state().path).toBe("/");
+  });
+});
+
+describe("two drives", () => {
+  beforeEach(async () => {
+    gateway.drives = [...gateway.drives, { id: "d2", name: "Backup", total: 1, free: 1, external: true }];
+    await state().refreshDrives();
+    await gateway.openDrive("d2", false);
+    gateway.calls = [];
+  });
+
+  it.each(["unsaved", "disconnected"])("only closes the one that failed to eject (%s)", async (code) => {
+    gateway.failNext = failure(code);
+    await state().eject("d2");
+    expect(state().driveId).toBe("d1");
+    expect(gateway.calls).not.toContain("forget d1");
+    expect([...gateway.open]).toEqual(["d1"]);
+    expect(state().notice?.text ?? warnings()[0]).toContain("“Backup”");
+    await state().openFolder("/Docs");
+    expect(state().path).toBe("/Docs");
+  });
+
+  it("leaves the one on screen alone when the other fails under Finder", () => {
+    state().driveLost({ drive: "d2", name: "Backup" });
+    expect(state().driveId).toBe("d1");
+    expect(warnings()).toEqual([expect.stringMatching(/“Backup”.*incompletos/)]);
+  });
+
+  it("keeps one warning for each that failed, whatever happens next", async () => {
+    state().driveLost({ drive: "d2", name: "Backup" });
+    await state().copyToDrive(["/pc/x"]);
+    expect(state().notice?.tone).toBe("ok");
+    await state().eject("d1");
+    await state().openDrive("d1");
+    state().driveLost({ drive: "d1", name: "Viagem" });
+    expect(warnings()).toEqual([expect.stringContaining("“Backup”"), expect.stringContaining("“Viagem”")]);
+    state().dismiss(state().warnings[0]!.id);
+    expect(warnings()).toEqual([expect.stringContaining("“Viagem”")]);
+  });
+
+  it("keeps the one on screen open when another one stops the app from quitting", () => {
+    state().closeBlocked({ why: "unsaved", drive: "d2", name: "Backup", closed: [] });
+    expect(state().driveId).toBe("d1");
+    expect(warnings()).toEqual([expect.stringMatching(/“Backup”.*incompletos/)]);
+  });
+
+  it("does not repeat itself while the first warning is still there", async () => {
+    state().driveLost({ drive: "d2", name: "Backup" });
+    await state().openDrive("d2");
+    state().driveLost({ drive: "d2", name: "Backup" });
+    expect(warnings()).toHaveLength(1);
+  });
+
+  it("still tells of lost files when the answer comes after moving on", async () => {
+    gateway.failNext = failure("unsaved");
+    const late = state().reload();
+    await state().openDrive("d2");
+    await late;
+    expect(state().driveId).toBe("d2");
+    expect(state().entries).toHaveLength(2);
+    expect(warnings()).toEqual([expect.stringContaining("“Viagem”")]);
+  });
+});
+
+describe("a failure heard of twice", () => {
+  const event = () => state().driveLost({ drive: "d1", name: "Viagem" });
+  const copy = async () => {
+    gateway.failNext = failure("unsaved");
+    await state().copyToDrive(["/pc/x"]);
+  };
+
+  const read = () => {
+    expect(warnings()).toHaveLength(1);
+    state().dismiss(state().warnings[0]!.id);
+  };
+
+  it("is told once when the copy says it first", async () => {
+    await copy();
+    read();
+    event();
+    expect(warnings()).toEqual([]);
+  });
+
+  it("is told once when the event comes during the copy", async () => {
+    gateway.copyToDrive = async () => {
+      event();
+      read();
+      throw failure("unsaved");
+    };
+    await state().copyToDrive(["/pc/x"]);
+    expect(state().driveId).toBeNull();
+    expect(warnings()).toEqual([]);
+    expect(state().notice).toBeNull();
+  });
+
+  it("is not taken for a mere disconnect while the event is on its way", async () => {
+    // The app has let go of the drive already.
+    gateway.open.delete("d1");
+    const forget = gateway.forgetDrive.bind(gateway);
+    gateway.forgetDrive = async (id) => (event(), forget(id));
+    await state().reload();
+    expect(state().driveId).toBeNull();
+    expect(warnings()).toHaveLength(1);
+    expect(state().notice).toBeNull();
+  });
+
+  it("is told again if it happens again", async () => {
+    await copy();
+    read();
+    await state().openDrive("d1");
+    await copy();
+    read();
   });
 });
 
@@ -131,6 +270,13 @@ describe("changing items", () => {
     expect([...state().selected]).toEqual(["Nova"]);
     expect(await state().rename("Nova", "Velha")).toBeNull();
     expect([...state().selected]).toEqual(["Velha"]);
+  });
+
+  it("closes the drive if that is where it fails", async () => {
+    gateway.failNext = failure("unsaved");
+    expect(await state().createFolder("Nova")).toBeNull();
+    expect(state().driveId).toBeNull();
+    expect(warnings()).toHaveLength(1);
   });
 
   it("returns the reason when the drive refuses", async () => {
