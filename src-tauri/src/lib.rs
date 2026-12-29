@@ -43,6 +43,7 @@ pub fn run() {
             commands::cancel_transfer,
             commands::eject_drive,
             commands::reveal_drive,
+            commands::failed_drives,
             commands::forget_drive,
             commands::pick,
         ])
@@ -73,10 +74,11 @@ pub fn run() {
                     let _ = app.emit("close-blocked", "copying");
                 }
                 RunEvent::ExitRequested { api, .. } => {
-                    if sessions.release_all().is_err() {
+                    if let Err(e) = sessions.release_all() {
                         api.prevent_exit();
                         show_window(app);
-                        let _ = app.emit("close-blocked", "in_use");
+                        let why = if e.code == "busy" { "in_use" } else { "unsaved" };
+                        let _ = app.emit("close-blocked", why);
                     }
                 }
                 #[cfg(target_os = "macos")]

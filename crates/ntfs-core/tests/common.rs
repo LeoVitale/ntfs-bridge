@@ -4,7 +4,11 @@
 use ntfs_core::*;
 use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tempfile::TempDir;
 
 pub struct Fixture {
@@ -38,6 +42,29 @@ impl Fixture {
         v
     }
 
+    /// Everything the engine asks of the drive passes through the result.
+    pub fn open_watched(&self, sector: Option<u32>) -> (RawVolume, Arc<Rig>) {
+        let f = OpenOptions::new().read(true).write(true).open(&self.image).unwrap();
+        let drive = Arc::new(Rig::default());
+        let gate = drive.clone();
+        let v = RawVolume::open_through(f.into(), OpenMode::Auto, sector, move |a| gate.answer(a));
+        (v.unwrap(), drive)
+    }
+
+    /// Where the file table starts.
+    pub fn mft(&self) -> u64 {
+        use std::os::unix::fs::FileExt;
+        let mut boot = [0; 512];
+        File::open(&self.image).unwrap().read_exact_at(&mut boot, 0).unwrap();
+        let cluster = u16::from_le_bytes([boot[11], boot[12]]) as u64 * boot[13] as u64;
+        cluster * u64::from_le_bytes(boot[0x30..0x38].try_into().unwrap())
+    }
+
+    /// As the drive would open after being pulled out right now.
+    pub fn reopened(&self) -> VolumeInfo {
+        self.try_open(OpenMode::Auto).unwrap().info().unwrap()
+    }
+
     pub fn local(&self, name: &str, data: &[u8]) -> PathBuf {
         let p = self.dir.path().join(name);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -60,6 +87,72 @@ impl Fixture {
             ),
             Err(_) => assert!(std::env::var_os("REQUIRE_NTFSPROGS").is_none(), "ntfsresize missing"),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Ask {
+    Read,
+    Write,
+    Flush,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Seen {
+    pub ask: Ask,
+    pub offset: u64,
+    pub len: usize,
+    pub refused: bool,
+    pub at: Instant,
+}
+
+/// Stands in for the drive: notes what is asked of it and fails on demand.
+#[derive(Default)]
+pub struct Rig {
+    pub seen: Mutex<Vec<Seen>>,
+    pub refuse_flush: AtomicBool,
+    pub refuse_writes: AtomicBool,
+    /// EIO if zero.
+    pub flush_errno: Mutex<i32>,
+    /// Cannot be read.
+    pub bad: Mutex<Option<Range<u64>>>,
+    /// Pulled out.
+    pub gone: Mutex<bool>,
+}
+
+impl Rig {
+    fn answer(&self, a: Access) -> Option<i32> {
+        let (ask, offset, len) = match a {
+            Access::Read { offset, len } => (Ask::Read, offset, len),
+            Access::Write { offset, data } => (Ask::Write, offset, data.len()),
+            Access::Flush => (Ask::Flush, 0, 0),
+        };
+        let gone = *self.gone.lock().unwrap();
+        let refused = gone || match ask {
+            Ask::Read => self
+                .bad
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|b| offset < b.end && b.start < offset + len as u64),
+            Ask::Write => self.refuse_writes.load(SeqCst),
+            Ask::Flush => self.refuse_flush.load(SeqCst),
+        };
+        self.seen.lock().unwrap().push(Seen { ask, offset, len, refused, at: Instant::now() });
+        let errno = match (ask, *self.flush_errno.lock().unwrap()) {
+            _ if gone => libc::ENXIO,
+            (Ask::Flush, e) if e != 0 => e,
+            _ => libc::EIO,
+        };
+        refused.then_some(errno)
+    }
+
+    pub fn total(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+
+    pub fn refused(&self) -> Vec<Instant> {
+        self.seen.lock().unwrap().iter().filter(|s| s.refused).map(|s| s.at).collect()
     }
 }
 

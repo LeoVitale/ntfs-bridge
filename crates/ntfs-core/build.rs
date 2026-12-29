@@ -24,7 +24,11 @@ fn main() {
         .flag_if_supported("-fno-strict-aliasing")
         .warnings(false)
         .compile("ntfs3g");
-    cc::Build::new()
+    let mut bridge = cc::Build::new();
+    if std::env::var("CARGO_FEATURE_FAULTS").is_ok() {
+        bridge.define("NB_FAULTS", None);
+    }
+    bridge
         .file("csrc/bridge.c")
         .define("HAVE_CONFIG_H", None)
         .define("_FILE_OFFSET_BITS", "64")

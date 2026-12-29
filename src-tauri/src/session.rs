@@ -25,11 +25,19 @@ impl Sessions {
         if mode == OpenMode::ForceWrite {
             self.close(id)?;
         }
-        let slot = lock(&self.open).entry(id.to_owned()).or_default().clone();
-        let mut slot = lock(&slot);
-        // Ejected from Finder or unplugged since: start over.
-        if slot.as_mut().is_some_and(|v| v.info().is_err_and(|e| e.code == "disconnected")) {
-            *slot = None;
+        let shared = lock(&self.open).entry(id.to_owned()).or_default().clone();
+        let mut slot = lock(&shared);
+        // Ejected from Finder or unplugged since: start over. But if files may
+        // be incomplete, say so once instead of hiding it behind a fresh start.
+        match slot.as_mut().map(|v| v.info()) {
+            Some(Err(e)) if e.code == "unsaved" => {
+                *slot = None;
+                drop(slot);
+                lock(&self.open).remove(id);
+                return Err(e);
+            }
+            Some(Err(_)) => *slot = None,
+            _ => {}
         }
         if slot.is_none() {
             match ntfs_core::open_drive(id, mode) {
@@ -51,17 +59,37 @@ impl Sessions {
         f(volume.as_mut())
     }
 
-    /// Fails with `busy`, and stays open, while another program uses it.
+    /// Fails with `busy`, and stays open, while another program uses it. After
+    /// any other failure it is closed, but not everything was saved.
     pub fn close(&self, id: &str) -> Result<()> {
-        match self.with(id, |v| v.detach()) {
+        let detached = self.with(id, |v| v.detach());
+        match &detached {
             Err(e) if e.code == "not_open" => return Ok(()),
-            other => other?,
+            Err(e) if e.code == "busy" => return detached,
+            _ => {}
         }
         let slot = lock(&self.open).remove(id);
-        match slot.and_then(|s| lock(&s).take()) {
-            Some(v) => v.close(),
-            None => Ok(()),
-        }
+        let closed = slot.and_then(|s| lock(&s).take()).map_or(Ok(()), |v| v.close());
+        detached.and(closed)
+    }
+
+    /// Lets go of the drives that failed with changes still unsaved, maybe
+    /// while only Finder was using them, and returns which. Asking does not
+    /// touch the drive.
+    pub fn take_failed(&self) -> Vec<String> {
+        let mut open = lock(&self.open);
+        let failed = |slot: &Shared| {
+            // Whoever is using it right now gets to know by themselves.
+            slot.try_lock().is_ok_and(|mut slot| {
+                slot.as_mut().is_some_and(|v| v.info().is_err_and(|e| e.code == "unsaved"))
+            })
+        };
+        let ids: Vec<String> =
+            open.iter().filter(|(_, slot)| failed(slot)).map(|(id, _)| id.clone()).collect();
+        let slots: Vec<_> = ids.iter().filter_map(|id| open.remove(id)).collect();
+        drop(open);
+        drop(slots);
+        ids
     }
 
     fn ids(&self) -> Vec<String> {
@@ -86,10 +114,11 @@ impl Sessions {
     pub fn close_all(&self) {
         for id in self.ids() {
             let slot = lock(&self.open).remove(&id);
-            if let Some(v) = slot.and_then(|s| lock(&s).take()) {
-                let _ = v.close();
+            let closed = slot.and_then(|s| lock(&s).take()).map_or(Ok(()), |v| v.close());
+            // A drive that just failed is better left alone.
+            if closed.is_ok() {
+                ntfs_core::hand_back(&id);
             }
-            ntfs_core::hand_back(&id);
         }
     }
 

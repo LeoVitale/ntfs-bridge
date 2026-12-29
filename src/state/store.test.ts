@@ -32,6 +32,34 @@ describe("drive lifecycle", () => {
     expect(gateway.calls).toContain("forget d1");
   });
 
+  it("says that files may be incomplete when the drive failed under Finder", async () => {
+    gateway.failed = ["d1"];
+    await state().refreshDrives();
+    expect(state().driveId).toBeNull();
+    expect(state().notice).toMatchObject({ tone: "error" });
+    expect(state().notice?.text).toContain("incompletos");
+    // told once
+    state().dismissNotice();
+    await state().refreshDrives();
+    expect(state().notice).toBeNull();
+  });
+
+  it("says so too when the failed drive is no longer there", async () => {
+    gateway.drives = [];
+    gateway.failed = ["d1"];
+    gateway.failedDrives = async () => [];
+    await state().refreshDrives();
+    expect(state().driveId).toBeNull();
+    expect(state().notice?.text).toContain("incompletos");
+  });
+
+  it("does not report a drive as ejected if not everything was saved", async () => {
+    gateway.failNext = failure("unsaved");
+    await state().eject("d1");
+    expect(state().driveId).toBeNull();
+    expect(state().notice?.text).toContain("incompletos");
+  });
+
   it("notices a disconnect in the middle of a copy", async () => {
     gateway.failNext = failure("disconnected");
     await state().copyToDrive(["/pc/x"]);

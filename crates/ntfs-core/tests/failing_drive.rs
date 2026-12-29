@@ -33,7 +33,11 @@ fn is_left_alone_after_a_few_refusals() {
     }
     assert!(!v.is_connected());
 
-    // Even if it would work again: what was refused is missing by now.
+    // Even if it would work again: what was refused is missing by now, and what
+    // was accepted before may be.
     limit_file_size(libc::RLIM_INFINITY);
-    assert_eq!(v.write_at(node, 0, &pattern(100_000, 2)).unwrap_err().code, "disconnected");
+    let left = std::fs::read(&fx.image).unwrap();
+    assert_eq!(v.write_at(node, 0, &pattern(100_000, 2)).unwrap_err().code, "unsaved");
+    assert_eq!(Box::new(v).close().unwrap_err().code, "unsaved");
+    assert!(std::fs::read(&fx.image).unwrap() == left, "written to after giving up");
 }

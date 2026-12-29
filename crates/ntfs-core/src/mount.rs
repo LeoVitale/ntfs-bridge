@@ -86,20 +86,25 @@ impl Mount {
             if !is_mounted(&self.path) {
                 log(format_args!("taken out of Finder"));
                 *attached = false;
-                let _ = self.server.stop();
+                let stopped = self.server.stop();
                 let _ = std::fs::remove_dir(&self.path);
-                ejected();
+                match stopped {
+                    Ok(()) => ejected(),
+                    // Finder has already said it is ejected. The app tells.
+                    Err(e) => log(format_args!("not everything was saved: {e}")),
+                }
                 return;
             }
         }
     }
 
     /// Fails with `busy` while any program has a file open there, unless
-    /// forced.
+    /// forced. Any other failure means that it is out of Finder, but that not
+    /// everything was saved.
     fn detach(&self, force: bool) -> Result<()> {
         let mut attached = self.attached();
         if !*attached {
-            return Ok(());
+            return self.unsaved().map_or(Ok(()), Err);
         }
         if let Err(e) = unmount(&self.path, force) {
             if is_mounted(&self.path) && !force {
@@ -110,44 +115,52 @@ impl Mount {
         let _ = std::fs::remove_dir(&self.path);
         self.server.stop()
     }
+
+    /// A drive that was merely pulled out has nothing left to report.
+    fn unsaved(&self) -> Option<Error> {
+        self.server.failure().filter(|e| e.code != "disconnected")
+    }
 }
 
 impl MountedVolume {
-    /// Without this, writes after an eject would land in the empty folder
-    /// left behind on the Mac's own disk.
-    fn files(&mut self) -> Result<&mut NativeVolume> {
-        if !*self.mount.attached() || !is_mounted(&self.mount.path) {
-            return Err(Error::new("disconnected", "no longer mounted"));
-        }
-        Ok(&mut self.files)
+    fn on_files<T>(&mut self, f: impl FnOnce(&mut NativeVolume) -> Result<T>) -> Result<T> {
+        // Without this, writes after an eject would land in the empty folder
+        // left behind on the Mac's own disk.
+        let mounted = *self.mount.attached() && is_mounted(&self.mount.path);
+        let result = match mounted {
+            true => f(&mut self.files),
+            false => Err(Error::new("disconnected", "no longer mounted")),
+        };
+        // All that comes through the mounted folder is that something failed.
+        result.map_err(|e| self.mount.server.failure().unwrap_or(e))
     }
 }
 
 impl Volume for MountedVolume {
     fn info(&mut self) -> Result<VolumeInfo> {
-        self.files()?.info()
+        self.on_files(|v| v.info())
     }
     fn stat(&mut self, path: &str) -> Result<Entry> {
-        self.files()?.stat(path)
+        self.on_files(|v| v.stat(path))
     }
     fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
-        self.files()?.list(path)
+        self.on_files(|v| v.list(path))
     }
     fn read(&mut self, path: &str, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        self.files()?.read(path, sink)
+        self.on_files(|v| v.read(path, sink))
     }
     fn mkdir(&mut self, path: &str) -> Result<()> {
-        self.files()?.mkdir(path)
+        self.on_files(|v| v.mkdir(path))
     }
     fn write_new(&mut self, path: &str, size: u64, modified_ms: i64, source: &mut dyn Read)
         -> Result<()> {
-        self.files()?.write_new(path, size, modified_ms, source)
+        self.on_files(|v| v.write_new(path, size, modified_ms, source))
     }
     fn rename(&mut self, from: &str, to: &str) -> Result<()> {
-        self.files()?.rename(from, to)
+        self.on_files(|v| v.rename(from, to))
     }
     fn remove(&mut self, path: &str) -> Result<()> {
-        self.files()?.remove(path)
+        self.on_files(|v| v.remove(path))
     }
 
     fn detach(&mut self) -> Result<()> {

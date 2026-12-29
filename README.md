@@ -38,6 +38,9 @@ crates/ntfs-core/    Motor: trait Volume e suas duas implementações
   arquivo nunca apaga o antigo antes da hora.
 - Durante uma mudança, o drive fica com a marca "sujo" do NTFS. Se o cabo sair no meio, o Windows oferece a
   verificação e o app abre o drive somente para leitura.
+- Se o drive se recusar a salvar o que já recebeu, o app para de usá-lo na mesma hora, até ele ser aberto de novo, e
+  avisa que os últimos arquivos podem estar incompletos. O drive continua com a marca "sujo". Se isso acontecer ao ejetar
+  pelo Finder, o Finder já terá mostrado o drive como ejetado: o aviso aparece só na janela do app.
 - Drives que o Windows não fechou direito (hibernação, inicialização rápida) abrem somente para leitura.
 - O app não roda como administrador. No Mac, quem pede a senha e abre o disco é o `authopen`, da Apple.
 

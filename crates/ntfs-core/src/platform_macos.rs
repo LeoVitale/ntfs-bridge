@@ -119,7 +119,8 @@ pub fn open_drive(id: &str, mode: OpenMode) -> Result<Box<dyn Volume>> {
     match opened.and_then(|v| show_in_finder(v, connected, ejected)) {
         Ok(v) => Ok(v),
         Err(e) => {
-            if mounted {
+            // One that just failed is better left alone.
+            if mounted && !matches!(e.code, "disconnected" | "unsaved") {
                 hand_back(id);
             }
             Err(e)

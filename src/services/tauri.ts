@@ -2,7 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type { Progress } from "../domain/types";
-import type { Gateway, OnProgress } from "./gateway";
+import type { CloseBlocked, Gateway, OnProgress } from "./gateway";
 
 function channel(onProgress: OnProgress) {
   const c = new Channel<Progress>();
@@ -25,6 +25,7 @@ export const tauriGateway: Gateway = {
   cancelTransfer: () => invoke("cancel_transfer"),
   ejectDrive: (drive) => invoke("eject_drive", { drive }),
   revealDrive: (drive) => invoke("reveal_drive", { drive }),
+  failedDrives: () => invoke("failed_drives"),
   forgetDrive: (drive) => invoke("forget_drive", { drive }),
   pick: (what) => invoke("pick", { what }),
 };
@@ -33,7 +34,7 @@ export const tauriGateway: Gateway = {
 export function listenToWindow(on: {
   dragging: (over: boolean) => void;
   dropped: (paths: string[]) => void;
-  closeBlocked: (why: "copying" | "in_use") => void;
+  closeBlocked: (why: CloseBlocked) => void;
 }): () => void {
   const pending = [
     getCurrentWebview().onDragDropEvent(({ payload }) => {
@@ -44,7 +45,7 @@ export function listenToWindow(on: {
         if (payload.paths.length) on.dropped(payload.paths);
       }
     }),
-    listen<"copying" | "in_use">("close-blocked", (e) => on.closeBlocked(e.payload)),
+    listen<CloseBlocked>("close-blocked", (e) => on.closeBlocked(e.payload)),
   ];
   return () => pending.forEach((p) => void p.then((stop) => stop()));
 }

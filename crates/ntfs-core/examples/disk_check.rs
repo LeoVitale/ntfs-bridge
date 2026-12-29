@@ -111,8 +111,9 @@ fn unplug(mut v: Box<dyn Volume>) {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     println!("out of Finder after {:?}", start.elapsed());
-    assert_eq!(v.info().unwrap_err().code, "disconnected");
-    v.close().unwrap();
+    // More than a disconnect: the file being copied is incomplete.
+    assert_eq!(v.info().unwrap_err().code, "unsaved");
+    assert_eq!(v.close().unwrap_err().code, "unsaved");
 }
 
 fn stall(mut v: Box<dyn Volume>) {

@@ -61,8 +61,13 @@ struct bdev {
 	char *bounce;
 	char *lines;
 	s64 *tags; /* line number on the device plus one, 0 if unused */
-	int lost;  /* the device is no longer there, or given up on */
+	int lost;    /* gone, or given up on. Nothing reaches it any more. */
+	int unsaved; /* writes since the last completed flush */
 	int failed_writes; /* in a row */
+#ifdef NB_FAULTS
+	nb_gate_cb gate;
+	void *gate_ctx;
+#endif
 };
 
 /*
@@ -71,6 +76,45 @@ struct bdev {
  * Reads do not count: one bad spot must not hide the other files.
  */
 #define MAX_FAILED_WRITES 3
+
+#ifdef NB_FAULTS
+static _Thread_local nb_gate_cb next_gate;
+static _Thread_local void *next_gate_ctx;
+static _Thread_local s64 next_sector;
+
+void nb_gate_next_open(nb_gate_cb gate, void *ctx, int64_t sector)
+{
+	next_gate = gate;
+	next_gate_ctx = ctx;
+	next_sector = sector;
+}
+#endif
+
+/* Asked before every access to the device. A lost one is left alone. */
+static int may_access(struct bdev *b, int what, const void *buf, s64 count,
+		      s64 off)
+{
+	if (b->lost) {
+		errno = ENXIO;
+		return 0;
+	}
+#ifdef NB_FAULTS
+	if (b->gate) {
+		int err = b->gate(b->gate_ctx, what, buf, count, off);
+
+		if (err) {
+			errno = err;
+			return 0;
+		}
+	}
+#else
+	(void)what;
+	(void)buf;
+	(void)count;
+	(void)off;
+#endif
+	return 1;
+}
 
 #define BDEV(dev) ((struct bdev *)(dev)->d_private)
 
@@ -91,6 +135,10 @@ static s64 full_pread(struct bdev *b, char *buf, s64 count, s64 off)
 {
 	s64 done = 0;
 
+	if (!may_access(b, NB_READ, NULL, count, off)) {
+		note_error(b);
+		return -1;
+	}
 	while (done < count) {
 		ssize_t n = pread(b->fd, buf + done, count - done,
 				  off + done);
@@ -111,10 +159,12 @@ static int full_pwrite(struct bdev *b, const char *buf, s64 count, s64 off)
 {
 	s64 done = 0;
 
-	if (b->lost) {
-		errno = ENXIO;
+	if (!may_access(b, NB_WRITE, buf, count, off)) {
+		note_failed_write(b);
 		return -1;
 	}
+	/* Even a refused write may have reached the drive in part. */
+	b->unsaved = 1;
 	while (done < count) {
 		ssize_t n = pwrite(b->fd, buf + done, count - done,
 				   off + done);
@@ -126,6 +176,7 @@ static int full_pwrite(struct bdev *b, const char *buf, s64 count, s64 off)
 		}
 		if (!n) {
 			errno = EIO;
+			note_failed_write(b);
 			return -1;
 		}
 		done += n;
@@ -195,6 +246,10 @@ static s64 bdev_pread(struct ntfs_device *dev, void *buf, s64 count, s64 off)
 		errno = EINVAL;
 		return -1;
 	}
+	if (b->lost) {
+		errno = ENXIO;
+		return -1;
+	}
 	if (count <= 4 * LINE_SIZE && !cached_pread(b, buf, count, off))
 		return count;
 	while (done < count) {
@@ -241,6 +296,10 @@ static s64 bdev_pwrite(struct ntfs_device *dev, const void *buf, s64 count,
 	}
 	if (count < 0 || off < 0) {
 		errno = EINVAL;
+		return -1;
+	}
+	if (b->lost) {
+		errno = ENXIO;
 		return -1;
 	}
 	NDevSetDirty(dev);
@@ -290,32 +349,40 @@ static int bdev_open(struct ntfs_device *dev, int flags)
 	return 0;
 }
 
+/*
+ * A drive that refuses to empty its cache may have lost any write it had
+ * accepted, and a later success would only hide that. So it gets no second
+ * chance.
+ */
 static int bdev_sync(struct ntfs_device *dev)
 {
-	int fd = BDEV(dev)->fd;
+	struct bdev *b = BDEV(dev);
 	int ret;
 
 	if (NDevReadOnly(dev))
 		return 0;
-	if (BDEV(dev)->lost) {
-		errno = ENXIO;
-		return -1;
-	}
+	if (!may_access(b, NB_FLUSH, NULL, 0, 0))
+		ret = -1;
 #ifdef __APPLE__
-	ret = ioctl(fd, DKIOCSYNCHRONIZECACHE);
-	if (ret && errno == ENOTTY)
-		ret = fcntl(fd, F_FULLFSYNC);
+	else {
+		ret = ioctl(b->fd, DKIOCSYNCHRONIZECACHE);
+		if (ret && errno == ENOTTY)
+			ret = fcntl(b->fd, F_FULLFSYNC);
+	}
 	/* Some USB bridges have no cache to flush and say so. */
 	if (ret && (errno == ENOTSUP || errno == ENOTTY || errno == EINVAL))
 		ret = 0;
 #else
-	ret = fsync(fd);
-#endif
-	if (ret)
-		note_failed_write(BDEV(dev));
 	else
-		NDevClearDirty(dev);
-	return ret;
+		ret = fsync(b->fd);
+#endif
+	if (ret) {
+		b->lost = 1;
+		return ret;
+	}
+	b->unsaved = 0;
+	NDevClearDirty(dev);
+	return 0;
 }
 
 /* The descriptor belongs to nb_open/nb_close, not to the library. */
@@ -368,6 +435,10 @@ static int bdev_stat(struct ntfs_device *dev, struct stat *buf)
 static int bdev_ioctl(struct ntfs_device *dev, unsigned long request,
 		      void *argp)
 {
+	if (BDEV(dev)->lost) {
+		errno = ENXIO;
+		return -1;
+	}
 	return ioctl(BDEV(dev)->fd, request, argp);
 }
 
@@ -441,6 +512,12 @@ int nb_open(int fd, int flags, nb_vol **out)
 	}
 	b->fd = fd;
 	b->align = sector_size(fd);
+#ifdef NB_FAULTS
+	b->gate = next_gate;
+	b->gate_ctx = next_gate_ctx;
+	if (next_sector)
+		b->align = next_sector;
+#endif
 	if (posix_memalign((void **)&b->bounce, MEM_ALIGN,
 			   IO_CHUNK + b->align)) {
 		b->bounce = NULL;
@@ -513,15 +590,26 @@ int nb_close(nb_vol *v)
 	errno = 0;
 	if (ntfs_umount(v->vol, FALSE))
 		ret = neg_errno();
+	if (b->unsaved)
+		ret = NB_E_UNSAVED;
 	bdev_destroy(b);
 	free(v);
 	return ret;
 }
 
-int nb_alive(nb_vol *v)
+int nb_state(nb_vol *v)
 {
-	return !BDEV(v->vol->dev)->lost;
+	struct bdev *b = BDEV(v->vol->dev);
+
+	return !b->lost ? NB_ALIVE : b->unsaved ? NB_UNSAVED : NB_GONE;
 }
+
+#ifdef NB_FAULTS
+void nb_forget_cache(nb_vol *v)
+{
+	memset(BDEV(v->vol->dev)->tags, 0, LINES * sizeof(s64));
+}
+#endif
 
 int nb_volume_info(nb_vol *v, nb_info *info)
 {
@@ -568,8 +656,13 @@ int nb_commit(nb_vol *v)
 	if (ret || v->keep_dirty)
 		return ret;
 	if (ntfs_volume_write_flags(v->vol, v->vol->flags & ~VOLUME_IS_DIRTY))
-		return neg_errno();
-	return flush_metadata(v->vol);
+		ret = neg_errno();
+	else
+		ret = flush_metadata(v->vol);
+	/* Not to be written along with later changes. */
+	if (ret)
+		ntfs_volume_write_flags(v->vol, v->vol->flags | VOLUME_IS_DIRTY);
+	return ret;
 }
 
 /*

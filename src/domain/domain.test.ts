@@ -88,8 +88,11 @@ describe("wording", () => {
     expect(plural(1, "item", "itens")).toBe("1 item");
   });
   it("explains every engine error in plain words", () => {
-    const codes = ["denied", "busy", "bitlocker", "not_ntfs", "disconnected", "no_space", "read_only", "not_found", "exists", "bad_name", "special_file", "wrong_kind", "into_itself", "transfer_running"];
+    const codes = ["denied", "busy", "bitlocker", "not_ntfs", "disconnected", "no_space", "read_only", "not_found", "exists", "bad_name", "special_file", "wrong_kind", "into_itself", "transfer_running", "unsaved"];
     for (const code of codes) expect(explain({ code, detail: "x" })).not.toContain("Detalhe");
+    // Losing the last files is not the same as pulling out an idle drive.
+    expect(explain({ code: "unsaved", detail: "" })).toContain("incompletos");
+    expect(explain({ code: "disconnected", detail: "" })).not.toContain("incompletos");
     expect(explain(toAppError(new Error("boom")))).toContain("boom");
   });
 });

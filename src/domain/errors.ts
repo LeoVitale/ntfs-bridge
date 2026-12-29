@@ -22,6 +22,8 @@ export function explain({ code, detail }: AppError): string {
     case "disconnected":
     case "not_open":
       return "O drive foi desconectado. Conecte-o de novo para continuar.";
+    case "unsaved":
+      return "O drive parou de responder antes de terminar de gravar. Os últimos arquivos podem estar incompletos, então não apague os originais. Desconecte o cabo, conecte de novo e confira esses arquivos.";
     case "no_space":
       return "Não há espaço suficiente no destino. Libere espaço ou copie menos arquivos.";
     case "read_only":

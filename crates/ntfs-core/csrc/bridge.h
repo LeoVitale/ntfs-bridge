@@ -14,6 +14,7 @@ enum {
 	NB_E_HIBERNATED = -10002, /* Windows still holds cached metadata */
 	NB_E_REPARSE = -10003,	  /* symlink, junction, cloud or compact file */
 	NB_E_BADNAME = -10004,	  /* name not allowed on Windows */
+	NB_E_UNSAVED = -10005,	  /* closed, but the last changes may be missing */
 };
 
 enum { NB_FILE = 0, NB_DIR = 1, NB_SPECIAL = 2 };
@@ -41,8 +42,10 @@ typedef int64_t (*nb_source_cb)(void *ctx, void *buf, size_t cap);
 /* Takes ownership of fd, also on failure. */
 int nb_open(int fd, int flags, nb_vol **out);
 int nb_close(nb_vol *v);
-/* Zero once a read or write found the device gone. */
-int nb_alive(nb_vol *v);
+/* Once lost, a drive stays lost and is not touched again, not even to close it.
+ * NB_UNSAVED: writes it had accepted may be missing. */
+enum { NB_ALIVE = 0, NB_GONE = 1, NB_UNSAVED = 2 };
+int nb_state(nb_vol *v);
 int nb_volume_info(nb_vol *v, nb_info *info);
 
 /* Bracket every group of changes. The volume carries the NTFS dirty flag in
@@ -90,5 +93,19 @@ int nb_remove_at(nb_vol *v, uint64_t dir, const char *name);
 /* Fails if the new name is taken. */
 int nb_move_at(nb_vol *v, uint64_t from_dir, const char *from, uint64_t to_dir,
 	       const char *to);
+
+/* What reaches the device. */
+enum { NB_READ = 0, NB_WRITE = 1, NB_FLUSH = 2 };
+
+#ifdef NB_FAULTS
+/* For tests: sees every access to the device before it happens, and refuses it
+ * by returning an errno. Applies to volumes this thread opens from now on.
+ * A sector size other than 0 replaces that of the device. */
+typedef int (*nb_gate_cb)(void *ctx, int what, const void *buf, int64_t len,
+			  int64_t off);
+void nb_gate_next_open(nb_gate_cb gate, void *ctx, int64_t sector);
+/* Makes the next reads come from the device again. */
+void nb_forget_cache(nb_vol *v);
+#endif
 
 #endif

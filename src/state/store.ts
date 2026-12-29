@@ -2,7 +2,7 @@ import { createStore, type StoreApi } from "zustand/vanilla";
 import { joinPath, parentPath, type Sort, type SortKey } from "../domain/entries";
 import { explain, toAppError } from "../domain/errors";
 import { plural } from "../domain/format";
-import type { Drive, Entry, OnConflict, Progress, VolumeInfo } from "../domain/types";
+import type { AppError, Drive, Entry, OnConflict, Progress, VolumeInfo } from "../domain/types";
 import type { Gateway, OnProgress } from "../services/gateway";
 
 export type TransferKind = "toDrive" | "toComputer" | "delete";
@@ -87,16 +87,17 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
     const fail = (e: unknown) => {
       const error = toAppError(e);
       if (error.code === "cancelled") return;
-      if (error.code === "disconnected" || error.code === "not_open") lose();
+      if (["disconnected", "not_open", "unsaved"].includes(error.code)) void lose();
       get().notify("error", explain(error));
     };
 
-    const lose = () => {
+    /** Returns why files may be incomplete, if they may. */
+    const lose = async (): Promise<AppError | null> => {
       const id = get().driveId;
-      if (!id) return;
+      if (!id) return null;
       visit++;
       set(closed);
-      void gateway.forgetDrive(id).catch(() => {});
+      return gateway.forgetDrive(id).then(() => null, toAppError);
     };
 
     const run = async (
@@ -145,9 +146,13 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
           set({ drives });
           const { driveId, transfer, opening } = get();
           if (driveId && !transfer && !opening && !drives.some((d) => d.id === driveId)) {
-            lose();
-            get().notify("error", explain({ code: "disconnected", detail: "" }));
+            const problem = await lose();
+            get().notify("error", explain(problem ?? { code: "disconnected", detail: "" }));
           }
+          // Finder may have run into it without anybody noticing here.
+          const failed = await gateway.failedDrives();
+          if (failed.includes(get().driveId ?? "")) void lose();
+          if (failed.length) get().notify("error", explain({ code: "unsaved", detail: "" }));
         } catch (e) {
           if (get().drives === null) {
             set({ drives: [] });

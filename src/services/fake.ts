@@ -11,6 +11,8 @@ export class FakeGateway implements Gateway {
   readOnlyReason: string | null = null;
   location: string | null = "/Users/ana/NTFS Bridge/Viagem";
   failNext: AppError | null = null;
+  /** Failed while only Finder was using them. */
+  failed: string[] = [];
   calls: string[] = [];
   /** When set, a copy waits for finish() or cancelTransfer(). */
   hold = false;
@@ -97,8 +99,12 @@ export class FakeGateway implements Gateway {
   async revealDrive(id: string) {
     this.step(`reveal ${id}`);
   }
+  async failedDrives() {
+    return this.failed.splice(0);
+  }
   async forgetDrive(id: string) {
     this.calls.push(`forget ${id}`);
+    if (this.failed.includes(id)) throw failure("unsaved");
   }
   async pick() {
     return this.picks;

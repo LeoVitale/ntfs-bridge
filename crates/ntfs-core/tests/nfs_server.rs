@@ -9,9 +9,12 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::Arc;
 use std::time::Duration;
 
 const NOENT: u32 = 2;
+const IO: u32 = 5;
 const ACCES: u32 = 13;
 const EXIST: u32 = 17;
 const INVAL: u32 = 22;
@@ -288,6 +291,15 @@ fn serve(fx: &Fixture) -> (Server, Client, Handle) {
     let mut c = Client::connect(&s);
     let root = c.mount().unwrap();
     (s, c, root)
+}
+
+/// The same with a drive that can be made to fail.
+fn serve_watched(fx: &Fixture, sector: Option<u32>) -> (Server, Client, Handle, Arc<Rig>) {
+    let (v, drive) = fx.open_watched(sector);
+    let s = Server::start(v).unwrap();
+    let mut c = Client::connect(&s);
+    let root = c.mount().unwrap();
+    (s, c, root, drive)
 }
 
 #[test]
@@ -609,4 +621,56 @@ fn writes_sent_ahead_all_arrive() {
     }
     s.stop().unwrap();
     fx.verify();
+}
+
+/// In 0.2.3 it was asked again every 250 ms while the copy went on.
+#[test]
+fn a_refused_flush_stops_the_copy() {
+    let fx = Fixture::new();
+    let (s, mut c, root, drive) = serve_watched(&fx, None);
+    let f = c.create(&root, "a.bin").unwrap();
+    drive.refuse_flush.store(true, SeqCst);
+    let block = pattern(100_000, 1);
+    let start = std::time::Instant::now();
+    // keeps writing, so the save comes from the five second limit
+    let refused = (0..).find_map(|i| {
+        assert!(start.elapsed() < Duration::from_secs(8), "the copy went on");
+        std::thread::sleep(Duration::from_millis(50));
+        c.write(&f, i % 100 * 100_000, &block).err()
+    });
+    assert_eq!(refused, Some(IO));
+    assert_eq!(drive.refused().len(), 1);
+    let asked = drive.total();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(c.read(&f, 0, 10).unwrap_err(), IO);
+    assert!(!s.is_connected());
+    // told every time, by stopping too
+    assert_eq!(s.failure().unwrap().code, "unsaved");
+    assert_eq!(s.stop().unwrap_err().code, "unsaved");
+    assert_eq!(s.stop().unwrap_err().code, "unsaved");
+    assert_eq!(drive.total(), asked);
+    assert_eq!(fx.reopened().read_only_reason, Some("unclean"));
+}
+
+/// One bad spot in the way of a save: the drive is still there, but asking it
+/// four times a second would not help it.
+#[test]
+fn a_failed_save_is_not_repeated_at_once() {
+    let fx = Fixture::new();
+    // On such a drive a file record is part of a sector, so it is read first.
+    let (s, mut c, root, drive) = serve_watched(&fx, Some(4096));
+    c.create(&root, "a").unwrap();
+    let mft = fx.mft();
+    *drive.bad.lock().unwrap() = Some(mft..mft + 4096);
+    s.forget_cache();
+    std::thread::sleep(Duration::from_millis(5500));
+    let tries = drive.refused();
+    let saves = 1 + tries.windows(2).filter(|w| w[1] - w[0] > Duration::from_millis(100)).count();
+    assert!(!tries.is_empty() && saves == 1, "{saves} saves, {} reads", tries.len());
+    assert!(s.is_connected());
+    assert_eq!(fx.reopened().read_only_reason, Some("unclean"));
+    *drive.bad.lock().unwrap() = None;
+    s.stop().unwrap();
+    assert!(!fx.reopened().read_only);
+    assert_eq!(names(&mut *fx.open(), "/"), ["a"]);
 }

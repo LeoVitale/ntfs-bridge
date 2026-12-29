@@ -6,6 +6,8 @@
 //!   is then served to Finder by a small file server inside this process.
 
 mod error;
+#[cfg(all(unix, feature = "faults"))]
+mod faults;
 #[cfg(unix)]
 mod log;
 mod ops;
@@ -32,6 +34,10 @@ mod platform;
 mod platform;
 
 pub use error::{Error, Result};
+#[cfg(all(unix, feature = "faults"))]
+pub use faults::Access;
+#[cfg(all(target_os = "macos", feature = "faults"))]
+pub use mount::show_in_finder;
 pub use native::NativeVolume;
 pub use ops::{delete, export, import, Control, Conflict, Progress};
 pub use platform::{eject, hand_back, list_drives, open_drive};

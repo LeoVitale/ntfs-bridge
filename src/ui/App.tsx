@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { explain } from "../domain/errors";
+import type { CloseBlocked } from "../services/gateway";
 import type { Store } from "../state/store";
 import { ConflictDialog } from "./ConflictDialog";
 import { StoreContext, useApp } from "./context";
@@ -10,7 +12,7 @@ import { Welcome } from "./Welcome";
 export type Listen = (on: {
   dragging: (over: boolean) => void;
   dropped: (paths: string[]) => void;
-  closeBlocked: (why: "copying" | "in_use") => void;
+  closeBlocked: (why: CloseBlocked) => void;
 }) => () => void;
 
 const POLL_MS = 3000;
@@ -53,14 +55,14 @@ export function App({ store, listen }: { store: Store; listen: Listen }) {
           else s.notify("error", "Abra um drive antes de soltar os arquivos.");
         },
         closeBlocked: (why) =>
-          store
-            .getState()
-            .notify(
-              "error",
-              why === "in_use"
-                ? "Outro programa está usando o drive. Feche os arquivos abertos nele antes de sair."
-                : "Há uma cópia em andamento. Espere terminar ou cancele antes de sair.",
-            ),
+          store.getState().notify(
+            "error",
+            {
+              in_use: "Outro programa está usando o drive. Feche os arquivos abertos nele antes de sair.",
+              copying: "Há uma cópia em andamento. Espere terminar ou cancele antes de sair.",
+              unsaved: explain({ code: "unsaved", detail: "" }),
+            }[why],
+          ),
       }),
     [store, listen],
   );

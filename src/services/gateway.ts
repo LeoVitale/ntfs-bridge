@@ -3,6 +3,9 @@ import type { Drive, Folder, OnConflict, Progress } from "../domain/types";
 export type PickKind = "files" | "folders" | "destination";
 export type OnProgress = (p: Progress) => void;
 
+/** Why the app does not quit: a copy, another program, or a failed save. */
+export type CloseBlocked = "copying" | "in_use" | "unsaved";
+
 /** Everything the interface needs from the outside world. */
 export interface Gateway {
   listDrives(): Promise<Drive[]>;
@@ -18,6 +21,9 @@ export interface Gateway {
   ejectDrive(drive: string): Promise<boolean>;
   /** Opens the drive in Finder or Explorer. */
   revealDrive(drive: string): Promise<void>;
+  /** Open drives whose last files may be incomplete. Each is told once. */
+  failedDrives(): Promise<string[]>;
+  /** Fails only if the last files on it may be incomplete. */
   forgetDrive(drive: string): Promise<void>;
   pick(what: PickKind): Promise<string[]>;
 }

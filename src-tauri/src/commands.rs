@@ -143,7 +143,6 @@ pub async fn eject_drive(sessions: Shared<'_>, drive: String) -> Result<bool> {
     .await
 }
 
-/// The drive was pulled out: let go of it without expecting an answer.
 /// Opens the drive in Finder or Explorer.
 #[tauri::command]
 pub async fn reveal_drive(sessions: Shared<'_>, drive: String) -> Result<()> {
@@ -158,12 +157,21 @@ pub async fn reveal_drive(sessions: Shared<'_>, drive: String) -> Result<()> {
     .await
 }
 
+/// Open drives whose last files may be incomplete. Each is told once.
+#[tauri::command]
+pub async fn failed_drives(sessions: Shared<'_>) -> Result<Vec<String>> {
+    let s = sessions.inner().clone();
+    blocking(move || Ok(s.take_failed())).await
+}
+
+/// The drive was pulled out: let go of it. Fails only if files may be
+/// incomplete.
 #[tauri::command]
 pub async fn forget_drive(sessions: Shared<'_>, drive: String) -> Result<()> {
     let s = sessions.inner().clone();
-    blocking(move || {
-        let _ = s.close(&drive);
-        Ok(())
+    blocking(move || match s.close(&drive) {
+        Err(e) if e.code == "unsaved" => Err(e),
+        _ => Ok(()),
     })
     .await
 }
