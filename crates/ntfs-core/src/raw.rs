@@ -126,6 +126,8 @@ fn entry(name: String, st: &NbStat) -> Entry {
 pub struct RawVolume {
     vol: NonNull<NbVol>,
     reason: Option<&'static str>,
+    /// Let go of only once the drive is closed.
+    hold: Option<Box<dyn Send>>,
 }
 
 // The handle is only used through &mut self, so by one thread at a time.
@@ -163,7 +165,15 @@ impl RawVolume {
         let mut out = std::ptr::null_mut();
         check(unsafe { nb_open(fd.into_raw_fd(), flags, &mut out) })?;
         let vol = NonNull::new(out).ok_or_else(|| Error::new("io", "no volume"))?;
-        Ok(Self { vol, reason })
+        Ok(Self { vol, reason, hold: None })
+    }
+
+    /// Keeps something for as long as the drive is open.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn holding(self, what: impl Send + 'static) -> Self {
+        let mut this = self;
+        this.hold = Some(Box::new(what));
+        this
     }
 
     /// Why the drive was given up on: `disconnected`, or `unsaved` if it had
@@ -341,10 +351,12 @@ impl Volume for RawVolume {
         self.check(unsafe { nb_commit(self.ptr()) })
     }
 
-    fn close(self: Box<Self>) -> Result<()> {
-        let vol = self.vol;
+    fn close(mut self: Box<Self>) -> Result<()> {
+        let (vol, hold) = (self.vol, self.hold.take());
         std::mem::forget(*self);
-        check(unsafe { nb_close(vol.as_ptr()) })
+        let closed = check(unsafe { nb_close(vol.as_ptr()) });
+        drop(hold);
+        closed
     }
 }
 

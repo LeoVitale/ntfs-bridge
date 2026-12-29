@@ -14,6 +14,8 @@ mod ops;
 mod volume;
 
 #[cfg(target_os = "macos")]
+mod claim;
+#[cfg(target_os = "macos")]
 mod mount;
 #[cfg(unix)]
 mod nfs;

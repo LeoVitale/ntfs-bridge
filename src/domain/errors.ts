@@ -15,6 +15,8 @@ export function explain({ code, detail }: AppError): string {
       return "O acesso foi negado. Tente de novo e autorize com a senha de administrador do computador.";
     case "busy":
       return "Outro programa está usando o drive. Feche os arquivos abertos nele e tente de novo.";
+    case "open_elsewhere":
+      return "Este drive já está aberto em outro NTFS Bridge neste Mac, talvez na conta de outra pessoa. Ejete o drive por lá e tente de novo.";
     case "bitlocker":
       return "Este drive está protegido com BitLocker. Desative a proteção no Windows para usá-lo aqui.";
     case "not_ntfs":
