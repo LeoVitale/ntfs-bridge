@@ -7,6 +7,7 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::NonNull;
+use std::time::Duration;
 use unicode_normalization::UnicodeNormalization;
 
 #[path = "nodes.rs"]
@@ -52,6 +53,7 @@ type SinkCb = extern "C" fn(*mut c_void, *const c_void, usize) -> c_int;
 type SourceCb = extern "C" fn(*mut c_void, *mut c_void, usize) -> i64;
 
 extern "C" {
+    static nb_max_held: c_int;
     fn nb_open(fd: c_int, flags: c_int, out: *mut *mut NbVol) -> c_int;
     fn nb_close(v: *mut NbVol) -> c_int;
     fn nb_state(v: *mut NbVol) -> c_int;
@@ -73,6 +75,11 @@ extern "C" {
     ) -> c_int;
     fn nb_rename(v: *mut NbVol, from: *const c_char, to: *const c_char) -> c_int;
     fn nb_remove(v: *mut NbVol, path: *const c_char) -> c_int;
+}
+
+/// No change is held in memory for longer than this.
+pub(crate) fn max_held() -> Duration {
+    Duration::from_secs(unsafe { nb_max_held } as u64)
 }
 
 fn check(ret: c_int) -> Result<()> {

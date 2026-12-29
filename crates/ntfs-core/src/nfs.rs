@@ -6,6 +6,7 @@
 //! file handle carries a random token, so other programs cannot walk in.
 
 use crate::log::log;
+use crate::raw::max_held;
 use crate::{Error, Kind, Node, RawVolume, Ref, Result, Ticks, VolumeInfo};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -27,10 +28,9 @@ pub const MOUNT_IO: u32 = 128 << 10;
 const MAX_RECORD: usize = MAX_IO as usize + 4096;
 const MAX_REPLY_LISTING: usize = 256 * 1024;
 
-/// The volume is marked clean again after this long without changes, and
-/// flushed at least this often during a long copy.
+/// The volume is marked clean again after this long without changes. During a
+/// long copy it is flushed every [`max_held`].
 const QUIET: Duration = Duration::from_secs(1);
-const FLUSH_EVERY: Duration = Duration::from_secs(5);
 /// After a failed save the next try waits, twice as long each time up to this.
 /// Asking a failing drive again and again only makes it worse.
 const MAX_PAUSE: Duration = Duration::from_secs(60);
@@ -1386,7 +1386,7 @@ impl State {
         }
         let result = self.save_if_due();
         self.failed_save = result.is_err().then(|| {
-            let pause = self.failed_save.map_or(FLUSH_EVERY, |(_, p)| (p * 2).min(MAX_PAUSE));
+            let pause = self.failed_save.map_or(max_held(), |(_, p)| (p * 2).min(MAX_PAUSE));
             (Instant::now(), pause)
         });
         result
@@ -1408,7 +1408,7 @@ impl State {
             return self.save();
         }
         let Some(vol) = &mut self.vol else { return Ok(()) };
-        if self.last_flush.elapsed() >= FLUSH_EVERY {
+        if self.last_flush.elapsed() >= max_held() {
             // Still busy: write everything out, but stay marked as in use.
             vol.begin()?;
             self.last_flush = Instant::now();

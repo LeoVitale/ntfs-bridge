@@ -54,6 +54,9 @@ int nb_volume_info(nb_vol *v, nb_info *info);
  * and nb_begin may be repeated for that. */
 int nb_begin(nb_vol *v);
 int nb_commit(nb_vol *v);
+/* No change is held for longer than this, in seconds. The next one sees to
+ * that, but after the last one the caller has to. */
+extern const int nb_max_held;
 /* Hands the changes to the drive, which may still keep them in its cache: what
  * fsync does on a Mac's own disk. */
 int nb_write_back(nb_vol *v);

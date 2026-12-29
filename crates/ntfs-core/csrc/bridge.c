@@ -684,8 +684,8 @@ int nb_save(nb_vol *v)
 }
 
 /* Changes by path come in groups of any length, with nobody else to save in
- * between. So no change is held for longer than this, in seconds. */
-#define MAX_HELD 5
+ * between. */
+const int nb_max_held = 5;
 /* Kept free for what a change needs besides the contents, in bytes. */
 #define SPARE (1024 * 1024)
 
@@ -701,7 +701,7 @@ static int before_change(nb_vol *v, s64 need)
 
 	b->ntaken = 0;
 	errno = 0;
-	if (blocks_age(b->blocks) >= MAX_HELD || b->gone_full ||
+	if (blocks_age(b->blocks) >= nb_max_held || b->gone_full ||
 	    b->ngone > MAX_GONE / 2 ||
 	    (b->ngone && room < (need + SPARE) >> v->vol->cluster_size_bits))
 		ret = save(v->vol);
