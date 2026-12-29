@@ -467,6 +467,8 @@ mod tests {
         for act in actions {
             let (s, drive) = (Arc::new(Sessions::default()), Arc::new(Drive::default()));
             let (left, told) = open(&s, "a", &drive).unwrap();
+            // As if the action were still busy with it when the engine calls.
+            let _in_hand = s.slot("a");
             *lock(&drive.failure) = Some("unsaved");
             assert!(act(&s));
             assert!(!s.has_open_drives());
