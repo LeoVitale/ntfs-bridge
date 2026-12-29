@@ -341,14 +341,20 @@ static int how_it_was_left(struct blocks *b)
 	record = boot.clusters_per_mft_record > 0
 			 ? boot.clusters_per_mft_record * cluster
 			 : (s64)1 << (-boot.clusters_per_mft_record & 31);
-	table = sle64_to_cpu(boot.mft_lcn) * cluster;
-	copy = sle64_to_cpu(boot.mftmirr_lcn) * cluster;
 	/* Nonsense is for the library to complain about. */
-	if (record < 512 || record > 65536 || table <= 0 || copy <= 0)
+	if (record < 512 || record > 65536 || (record & (record - 1)) ||
+	    __builtin_mul_overflow(sle64_to_cpu(boot.mft_lcn), cluster,
+				   &table) ||
+	    __builtin_mul_overflow(sle64_to_cpu(boot.mftmirr_lcn), cluster,
+				   &copy) ||
+	    table <= 0 || copy <= 0)
 		return 0;
 	size = cluster > 4 * record ? cluster : 4 * record;
 	if (size > FILE_first_user * record)
 		size = FILE_first_user * record;
+	/* A sector may have any size here, and only whole records will do. */
+	if (size % record)
+		return 0;
 	a = malloc(size);
 	c = malloc(size);
 	if (!a || !c || blocks_read(b, a, size, table) != size ||

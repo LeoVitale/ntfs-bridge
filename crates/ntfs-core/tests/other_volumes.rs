@@ -4,6 +4,7 @@
 
 mod common;
 use common::*;
+use ntfs_core::*;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::FileExt;
 
@@ -35,5 +36,27 @@ fn bits_behind_the_last_cluster() {
     let mut v = fx.open();
     for (path, data) in &files {
         assert!(content(&mut *v, path) == *data);
+    }
+}
+
+/// Sectors of 2100 bytes: the cluster does not end where a file record does.
+/// The library refuses that, and nothing may go wrong before it is asked.
+#[test]
+fn a_sector_size_that_makes_no_sense() {
+    const TABLE: u64 = 1000;
+    const COPY: u64 = 2000;
+    let fx = Fixture::new();
+    poke(&fx, 11, &2100u16.to_le_bytes());
+    poke(&fx, 13, &[1]);
+    poke(&fx, 0x30, &[TABLE.to_le_bytes(), COPY.to_le_bytes()].concat());
+    poke(&fx, 0x40, &[0xf7]); // file records of 512 bytes
+    let mut record = [0; 512];
+    record[..8].copy_from_slice(b"FILE\x2a\0\x02\0");
+    record[44..46].copy_from_slice(b"AA");
+    for place in [TABLE, COPY] {
+        poke(&fx, place * 2100, &record.repeat(5));
+    }
+    for mode in [OpenMode::Auto, OpenMode::ForceWrite] {
+        assert_eq!(fx.try_open(mode).err().unwrap().code, "not_ntfs");
     }
 }
