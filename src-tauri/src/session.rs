@@ -16,8 +16,8 @@ struct Slot {
     volume: Mutex<Option<Box<dyn Volume>>>,
 }
 
-/// A drive that failed while the app was not asking anything of it, with files
-/// on it that may be incomplete.
+/// A drive that failed without anyone ejecting it in the app, with files on it
+/// that may be incomplete.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Lost {
     pub drive: String,
