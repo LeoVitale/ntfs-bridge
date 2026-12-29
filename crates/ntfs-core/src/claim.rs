@@ -11,7 +11,15 @@ use std::path::{Path, PathBuf};
 /// Lasts until it is dropped or this program ends, no matter how. The programs
 /// we start do not inherit it, as Rust opens every file that way.
 pub struct Claim {
-    _locked: File,
+    locked: File,
+}
+
+impl Drop for Claim {
+    /// Closing the file is not enough. A program that another thread is just
+    /// starting has a copy of it for an instant, and that would keep the lock.
+    fn drop(&mut self) {
+        unsafe { libc::flock(self.locked.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 /// The same for every account on this Mac. Unlike `/tmp`, macOS does not clean
@@ -30,11 +38,12 @@ pub fn claim(id: &str) -> Result<Claim> {
             let e = std::io::Error::last_os_error();
             return Err(if e.kind() == ErrorKind::WouldBlock { elsewhere() } else { e.into() });
         }
+        let claim = Claim { locked: file };
         // Someone may have deleted the file just now. A lock on it is worth
         // nothing then, because the next one to come makes another.
-        let (mine, current) = (file.metadata()?, std::fs::symlink_metadata(&path));
+        let (mine, current) = (claim.locked.metadata()?, std::fs::symlink_metadata(&path));
         if current.is_ok_and(|c| (c.dev(), c.ino()) == (mine.dev(), mine.ino())) {
-            return Ok(Claim { _locked: file });
+            return Ok(claim);
         }
     }
     Err(elsewhere())
@@ -94,6 +103,19 @@ mod tests {
         claim(&a.0).unwrap();
         // whoever comes from another account can still read, and so lock, it
         assert_eq!(path(&a.0).metadata().unwrap().mode() & 0o777, 0o644);
+    }
+
+    /// It has a copy of every open file until it takes over.
+    #[test]
+    fn a_program_being_started_does_not_keep_the_drive() {
+        let id = Id::new(6);
+        let held = claim(&id.0).unwrap();
+        let copy = held.locked.try_clone().unwrap();
+        drop(held);
+        let _next = claim(&id.0).unwrap();
+        // Nor does it take the drive from whoever has it by then.
+        drop(copy);
+        assert!(refused(&id.0));
     }
 
     #[test]
