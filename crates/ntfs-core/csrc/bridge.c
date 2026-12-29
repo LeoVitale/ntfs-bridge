@@ -296,24 +296,49 @@ static void bdev_destroy(struct bdev *b)
 #define LEFT_MARKED 1 /* in use: the dirty mark is there */
 #define LEFT_TORN 2   /* in the middle of writing one of the records below */
 
-static int is_marked(const char *record, s64 size)
+/* The first attribute of this type in a file record. NULL without one, or if it
+ * does not lie in the record: this is read before the library checks it. */
+static const ATTR_RECORD *find_attr(const char *record, s64 size,
+				    ATTR_TYPES type)
 {
-	const MFT_RECORD *m = (const MFT_RECORD *)record;
-	s64 at = le16_to_cpu(m->attrs_offset);
+	s64 at = le16_to_cpu(((const MFT_RECORD *)record)->attrs_offset);
 
 	while (at + (s64)sizeof(ATTR_RECORD) <= size) {
 		const ATTR_RECORD *a = (const ATTR_RECORD *)(record + at);
-		s64 value = at + le16_to_cpu(a->value_offset);
 
 		if (a->type == AT_END || !a->length)
 			break;
-		if (a->type == AT_VOLUME_INFORMATION)
-			return value + (s64)sizeof(VOLUME_INFORMATION) <= size &&
-			       (((const VOLUME_INFORMATION *)(record + value))
-					->flags & VOLUME_IS_DIRTY);
+		if (a->type == type)
+			return a;
 		at += le32_to_cpu(a->length);
 	}
-	return 0;
+	return NULL;
+}
+
+static int is_marked(const char *record, s64 size)
+{
+	const ATTR_RECORD *a = find_attr(record, size, AT_VOLUME_INFORMATION);
+	s64 value;
+
+	if (!a)
+		return 0;
+	value = (const char *)a - record + le16_to_cpu(a->value_offset);
+	return value + (s64)sizeof(VOLUME_INFORMATION) <= size &&
+	       (((const VOLUME_INFORMATION *)(record + value))->flags &
+		VOLUME_IS_DIRTY);
+}
+
+/* How long the copy of the file table is, from its own file record. 0 if that
+ * does not say. */
+static s64 length_of_copy(char *record, s64 size)
+{
+	const ATTR_RECORD *a;
+
+	if (ntfs_mst_post_read_fixup((NTFS_RECORD *)record, size) ||
+	    !ntfs_is_mft_record(((MFT_RECORD *)record)->magic))
+		return 0;
+	a = find_attr(record, size, AT_DATA);
+	return a && a->non_resident ? sle64_to_cpu(a->data_size) : 0;
 }
 
 /*
@@ -327,7 +352,7 @@ static int is_marked(const char *record, s64 size)
 static int how_it_was_left(struct blocks *b)
 {
 	NTFS_BOOT_SECTOR boot;
-	s64 cluster, record, size, table, copy, i;
+	s64 cluster, record, size, table, copy, held, i;
 	char *a = NULL, *c = NULL;
 	int ret = -1;
 
@@ -357,8 +382,14 @@ static int how_it_was_left(struct blocks *b)
 		return 0;
 	a = malloc(size);
 	c = malloc(size);
-	if (!a || !c || blocks_read(b, a, size, table) != size ||
-	    blocks_read(b, c, size, copy) != size)
+	if (!a || !c || blocks_read(b, a, size, table) != size)
+		goto out;
+	/* The copy need not fill its cluster. Four records are always there. */
+	memcpy(c, a + FILE_MFTMirr * record, record);
+	held = length_of_copy(c, record);
+	if (held > 0 && held < size)
+		size = held < 4 * record ? 4 * record : held - held % record;
+	if (blocks_read(b, c, size, copy) != size)
 		goto out;
 	if (memcmp(a, c, size) && blocks_pretend(b, a, size, copy))
 		goto out;
