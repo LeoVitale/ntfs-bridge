@@ -1,7 +1,7 @@
 mod commands;
 mod session;
 
-use session::{Lost, Sessions};
+use session::{Blocked, Lost, Sessions};
 use std::sync::Arc;
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
@@ -58,7 +58,7 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.state::<Arc<Sessions>>().is_busy() {
                     api.prevent_close();
-                    let _ = window.emit("close-blocked", "copying");
+                    let _ = window.emit("close-blocked", Blocked::Copying);
                 } else if cfg!(target_os = "macos")
                     && window.state::<Arc<Sessions>>().has_open_drives()
                 {
@@ -77,14 +77,14 @@ pub fn run() {
                 // Cmd+Q does not go through the window.
                 RunEvent::ExitRequested { api, .. } if sessions.is_busy() => {
                     api.prevent_exit();
-                    let _ = app.emit("close-blocked", "copying");
+                    let _ = app.emit("close-blocked", Blocked::Copying);
                 }
                 RunEvent::ExitRequested { api, .. } => {
-                    if let Err(e) = sessions.release_all() {
+                    if let Err(blocked) = sessions.release_all() {
                         api.prevent_exit();
+                        // Before it comes up and asks for a drive now closed.
+                        let _ = app.emit("close-blocked", blocked);
                         show_window(app);
-                        let why = if e.code == "busy" { "in_use" } else { "unsaved" };
-                        let _ = app.emit("close-blocked", why);
                     }
                 }
                 #[cfg(target_os = "macos")]

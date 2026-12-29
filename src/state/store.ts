@@ -3,7 +3,7 @@ import { joinPath, parentPath, type Sort, type SortKey } from "../domain/entries
 import { explain, toAppError } from "../domain/errors";
 import { plural } from "../domain/format";
 import type { Drive, Entry, OnConflict, Progress, VolumeInfo } from "../domain/types";
-import type { Gateway, LostDrive, OnProgress } from "../services/gateway";
+import type { CloseBlocked, Gateway, LostDrive, OnProgress } from "../services/gateway";
 
 export type TransferKind = "toDrive" | "toComputer" | "delete";
 
@@ -70,6 +70,7 @@ export interface State {
   eject(id: string): Promise<void>;
   reveal(): Promise<void>;
   driveLost(lost: LostDrive): void;
+  closeBlocked(blocked: CloseBlocked): void;
   notify(tone: Notice["tone"], text: string): void;
   /** Closes a notice or a warning. */
   dismiss(id: number): void;
@@ -377,6 +378,19 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
       driveLost({ drive, name }) {
         if (name) names.set(drive, name);
         warn(drive);
+      },
+
+      closeBlocked(blocked) {
+        if (blocked.why === "copying")
+          return get().notify("error", "Há uma cópia em andamento. Espere terminar ou cancele antes de sair.");
+        const { why, drive, name, closed } = blocked;
+        // Asking for them again would only find them closed, and hide the reason.
+        closed.forEach(leave);
+        if (why === "unsaved") return get().driveLost({ drive, name });
+        get().notify(
+          "error",
+          `Outro programa está usando o drive${name && ` “${name}”`}. Feche os arquivos abertos nele antes de sair.`,
+        );
       },
 
       notify: (tone, text) => set({ notice: { id: ++noticeId, tone, text } }),

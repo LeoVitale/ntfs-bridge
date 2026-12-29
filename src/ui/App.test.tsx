@@ -131,6 +131,25 @@ it("keeps the warnings about files until each is closed", async () => {
   expect(screen.getByText(/“Viagem” parou de responder/)).toBeInTheDocument();
 });
 
+it("says why it did not quit, not that the drive it closed is gone", async () => {
+  const { gateway, window: app } = await opened();
+  const focus = () => act(async () => void window.dispatchEvent(new Event("focus")));
+  gateway.open.clear();
+  act(() => app().closeBlocked({ why: "in_use", drive: "d2", name: "Backup", closed: ["d1"] }));
+  await focus();
+  expect(screen.getByText(/está usando o drive “Backup”.*antes de sair/)).toBeInTheDocument();
+  expect(screen.queryByText(/desconectado/)).toBeNull();
+});
+
+it("keeps the warning about files when the app does not quit", async () => {
+  const { gateway, window: app } = await opened();
+  gateway.open.clear();
+  act(() => app().closeBlocked({ why: "unsaved", drive: "d1", name: "Viagem", closed: [] }));
+  await act(async () => void window.dispatchEvent(new Event("focus")));
+  expect(screen.getByText(/“Viagem” parou de responder/)).toBeInTheDocument();
+  expect(screen.queryByText(/desconectado/)).toBeNull();
+});
+
 it("offers no way around a hibernated Windows", async () => {
   const gateway = new FakeGateway();
   gateway.readOnlyReason = "hibernated";

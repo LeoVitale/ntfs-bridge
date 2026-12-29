@@ -136,6 +136,12 @@ describe("two drives", () => {
     expect(warnings()).toEqual([expect.stringContaining("“Viagem”")]);
   });
 
+  it("keeps the one on screen open when another one stops the app from quitting", () => {
+    state().closeBlocked({ why: "unsaved", drive: "d2", name: "Backup", closed: [] });
+    expect(state().driveId).toBe("d1");
+    expect(warnings()).toEqual([expect.stringMatching(/“Backup”.*incompletos/)]);
+  });
+
   it("does not repeat itself while the first warning is still there", async () => {
     state().driveLost({ drive: "d2", name: "Backup" });
     await state().openDrive("d2");

@@ -33,7 +33,7 @@ export const tauriGateway: Gateway = {
 export function listenToWindow(on: {
   dragging: (over: boolean) => void;
   dropped: (paths: string[]) => void;
-  closeBlocked: (why: CloseBlocked) => void;
+  closeBlocked: (blocked: CloseBlocked) => void;
   driveLost: (lost: LostDrive) => void;
 }): () => void {
   const pending = [

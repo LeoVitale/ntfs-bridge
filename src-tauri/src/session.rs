@@ -25,6 +25,16 @@ pub struct Lost {
     pub name: String,
 }
 
+/// Why the app does not quit. `closed` are the drives it had let go of before
+/// it got to this one.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "why", rename_all = "snake_case")]
+pub enum Blocked {
+    Copying,
+    InUse { drive: String, name: String, closed: Vec<String> },
+    Unsaved { drive: String, name: String, closed: Vec<String> },
+}
+
 type Left = Box<dyn FnOnce(Result<()>) + Send>;
 
 #[derive(Default)]
@@ -172,13 +182,21 @@ impl Sessions {
         !lock(&self.open).is_empty()
     }
 
-    /// Before quitting. The first drive in use stops it.
-    pub fn release_all(&self) -> Result<()> {
-        for id in self.ids() {
-            // One that just failed is better left alone, and is not here.
-            if self.release(&id)? {
-                ntfs_core::hand_back(&id);
+    /// Before quitting. The first drive that is in use, or fails, stops it.
+    pub fn release_all(&self) -> std::result::Result<(), Blocked> {
+        let mut closed = Vec::new();
+        for drive in self.ids() {
+            let name = self.slot(&drive).map(|s| s.name()).unwrap_or_default();
+            match self.release(&drive) {
+                Ok(true) => ntfs_core::hand_back(&drive),
+                // It has just failed, and is better left alone.
+                Ok(false) => {}
+                // Pulled out with nothing left to save.
+                Err(e) if e.code == "disconnected" => {}
+                Err(e) if e.code == "busy" => return Err(Blocked::InUse { drive, name, closed }),
+                Err(_) => return Err(Blocked::Unsaved { drive, name, closed }),
             }
+            closed.push(drive);
         }
         Ok(())
     }
@@ -437,14 +455,20 @@ mod tests {
     /// Whoever ejects, quits or opens it again gets the answer right there.
     #[test]
     fn what_an_action_reports_is_not_told_again() {
-        type Action = fn(&Arc<Sessions>) -> Result<()>;
-        let actions: [Action; 3] =
-            [|s| s.close("a"), |s| s.release_all(), |s| open(s, "a", &Arc::default()).map(drop)];
+        type Action = fn(&Arc<Sessions>) -> bool;
+        fn failed(r: Result<()>) -> bool {
+            r.is_err_and(|e| e.code == "unsaved")
+        }
+        let actions: [Action; 3] = [
+            |s| failed(s.close("a")),
+            |s| matches!(s.release_all(), Err(Blocked::Unsaved { .. })),
+            |s| failed(open(s, "a", &Arc::default()).map(drop)),
+        ];
         for act in actions {
             let (s, drive) = (Arc::new(Sessions::default()), Arc::new(Drive::default()));
             let (left, told) = open(&s, "a", &drive).unwrap();
             *lock(&drive.failure) = Some("unsaved");
-            assert_eq!(act(&s).unwrap_err().code, "unsaved");
+            assert!(act(&s));
             assert!(!s.has_open_drives());
             // The next opening has nothing to do with it.
             open(&s, "a", &Arc::default()).unwrap();
@@ -452,6 +476,35 @@ mod tests {
             assert!(told.try_recv().is_err());
             s.with("a", |v| v.list("/")).unwrap();
         }
+    }
+
+    #[test]
+    fn quitting_names_the_drive_that_stops_it() {
+        for code in ["busy", "unsaved"] {
+            let (s, stops) = (Arc::new(Sessions::default()), Arc::new(Drive::default()));
+            open(&s, "a", &Arc::default()).unwrap();
+            open(&s, "b", &stops).unwrap();
+            *lock(&stops.failure) = Some(code);
+            let blocked = s.release_all().unwrap_err();
+            // Which of the two comes first is up to the list.
+            let closed = if s.slot("a").is_none() { vec!["a".to_owned()] } else { Vec::new() };
+            let (drive, name) = ("b".to_owned(), "Viagem".to_owned());
+            let in_use = code == "busy";
+            assert_eq!(blocked, match in_use {
+                true => Blocked::InUse { drive, name, closed },
+                false => Blocked::Unsaved { drive, name, closed },
+            });
+            assert_eq!(s.slot("b").is_some(), in_use);
+        }
+    }
+
+    #[test]
+    fn a_drive_pulled_out_with_nothing_pending_does_not_stop_the_app_from_quitting() {
+        let (s, drive) = (Arc::new(Sessions::default()), Arc::new(Drive::default()));
+        open(&s, "a", &drive).unwrap();
+        *lock(&drive.failure) = Some("disconnected");
+        s.release_all().unwrap();
+        assert!(!s.has_open_drives());
     }
 
     #[test]

@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { explain } from "../domain/errors";
 import type { CloseBlocked, LostDrive } from "../services/gateway";
 import type { Store } from "../state/store";
 import { ConflictDialog } from "./ConflictDialog";
@@ -12,7 +11,7 @@ import { Welcome } from "./Welcome";
 export type Listen = (on: {
   dragging: (over: boolean) => void;
   dropped: (paths: string[]) => void;
-  closeBlocked: (why: CloseBlocked) => void;
+  closeBlocked: (blocked: CloseBlocked) => void;
   driveLost: (lost: LostDrive) => void;
 }) => () => void;
 
@@ -55,15 +54,7 @@ export function App({ store, listen }: { store: Store; listen: Listen }) {
           if (s.info) void s.copyToDrive(paths);
           else s.notify("error", "Abra um drive antes de soltar os arquivos.");
         },
-        closeBlocked: (why) =>
-          store.getState().notify(
-            "error",
-            {
-              in_use: "Outro programa está usando o drive. Feche os arquivos abertos nele antes de sair.",
-              copying: "Há uma cópia em andamento. Espere terminar ou cancele antes de sair.",
-              unsaved: explain({ code: "unsaved", detail: "" }),
-            }[why],
-          ),
+        closeBlocked: (blocked) => store.getState().closeBlocked(blocked),
         driveLost: (lost) => store.getState().driveLost(lost),
       }),
     [store, listen],
