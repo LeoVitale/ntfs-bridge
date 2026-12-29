@@ -75,6 +75,21 @@ fn a_drive_that_fails_during_a_copy() {
     assert_eq!(m.fx.reopened().read_only_reason, Some("unclean"));
 }
 
+/// macOS accepts writes long before the drive does. A program that asks whether
+/// its file is safe, as copying does, must not be told yes.
+#[test]
+fn a_refused_write_reaches_the_program() {
+    use std::io::Write;
+    let mut m = mount();
+    m.drive.refuse_writes.store(true, SeqCst);
+    let copied = fs::File::create(m.place.join("a.bin"))
+        .and_then(|mut f| f.write_all(&pattern(500_000, 1)).and_then(|()| f.sync_all()));
+    assert!(copied.is_err());
+    assert_eq!(m.drive.refused().len(), 3);
+    assert_eq!(m.vol.detach().unwrap_err().code, "unsaved");
+    assert_eq!(m.vol.close().unwrap_err().code, "unsaved");
+}
+
 #[test]
 fn pulling_the_cable_during_a_copy() {
     let mut m = mount();

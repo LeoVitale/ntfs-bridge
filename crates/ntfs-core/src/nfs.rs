@@ -322,6 +322,9 @@ struct Shared {
     work: Mutex<Work>,
     work_changed: Condvar,
     token: [u8; 16],
+    /// Another one means that writes not yet committed may be lost, so the
+    /// client sends them again.
+    verifier: u64,
     uid: u32,
     gid: u32,
     sealed: AtomicBool,
@@ -341,8 +344,10 @@ impl Server {
         use crate::Volume;
         let info = vol.info()?;
         let read_only = info.read_only;
-        let mut token = [0; 16];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut token)?;
+        let (mut token, mut verifier) = ([0; 16], [0; 8]);
+        let mut random = std::fs::File::open("/dev/urandom")?;
+        random.read_exact(&mut token)?;
+        random.read_exact(&mut verifier)?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         let shared = Arc::new(Shared {
@@ -368,6 +373,7 @@ impl Server {
             }),
             work_changed: Condvar::new(),
             token,
+            verifier: u64::from_be_bytes(verifier),
             uid: unsafe { libc::getuid() },
             gid: unsafe { libc::getgid() },
             sealed: AtomicBool::new(false),
@@ -459,13 +465,9 @@ impl Server {
     }
 
     fn finish(&self) -> (Option<RawVolume>, Result<()>) {
-        use crate::Volume;
         let mut state = lock(&self.shared.state);
-        let mut vol = state.vol.take();
-        let marked = match &mut vol {
-            Some(v) if state.changed => v.commit(),
-            _ => Ok(()),
-        };
+        let marked = state.save();
+        let vol = state.vol.take();
         drop(state);
         if !self.shared.stopping.swap(true, SeqCst) {
             for c in lock(&self.shared.connections).drain(..) {
@@ -507,6 +509,13 @@ fn accept(shared: Arc<Shared>, listener: TcpListener) {
             let ended = serve(&shared, &stream);
             if !shared.stopping.load(SeqCst) {
                 log(format_args!("macOS hung up: {ended:?}"));
+                // All we hear of an eject in Finder, and the cable may be
+                // pulled next. A failure is found again by `stop`.
+                let mut state = lock(&shared.state);
+                if let Err(e) = state.save() {
+                    log(format_args!("saving the volume failed: {} {}", e.code, e.detail));
+                }
+                shared.note_loss(&state);
             }
             let _ = stream.shutdown(Shutdown::Both);
         });
@@ -634,6 +643,8 @@ fn accepted(xid: u32, code: u32) -> Output {
 struct Write3<'a> {
     handle: &'a [u8],
     offset: u64,
+    /// 0: may be held back until a COMMIT.
+    stable: u32,
     data: &'a [u8],
 }
 
@@ -645,9 +656,9 @@ impl<'a> Write3<'a> {
         let mut input = Input(&job.record[job.call.args..]);
         let mut read = || {
             let (handle, offset) = (input.opaque()?, input.u64()?);
-            let (count, _stable) = (input.u32()?, input.u32()?);
+            let (count, stable) = (input.u32()?, input.u32()?);
             let data = input.opaque()?.get(..count as usize).ok_or(Garbage)?;
-            Ok::<_, Garbage>(Self { handle, offset, data })
+            Ok::<_, Garbage>(Self { handle, offset, stable, data })
         };
         read().ok().filter(|w| !w.data.is_empty())
     }
@@ -779,7 +790,8 @@ impl Shared {
         let data = writes.iter().map(|w| w.data).collect::<Vec<_>>().concat();
         let mut args = Output::default();
         args.opaque(writes[0].handle).u64(writes[0].offset);
-        args.u32(data.len() as u32).u32(0).opaque(&data);
+        let stable = writes.iter().map(|w| w.stable).max().unwrap_or(0);
+        args.u32(data.len() as u32).u32(stable).opaque(&data);
         let whole = Job {
             call: Call { args: 0, ..first.call },
             record: args.0,
@@ -1020,7 +1032,7 @@ impl Shared {
                 })
             }
             7 => {
-                let (offset, count, _stable) = (input.u64()?, input.u32()?, input.u32()?);
+                let (offset, count, stable) = (input.u64()?, input.u32()?, input.u32()?);
                 let data = input.opaque()?;
                 let data = data.get(..count as usize).ok_or(Garbage)?;
                 self.node_of(handle).and_then(|node| {
@@ -1031,10 +1043,11 @@ impl Shared {
                     if !data.is_empty() {
                         state.vol()?.write_at(node, offset, data)?;
                     }
+                    if stable != 0 {
+                        state.vol()?.write_back()?;
+                    }
                     self.change(state, node, Some(before), out);
-                    // Already on the device, whose cache the flush thread
-                    // empties. A local Mac disk promises the same.
-                    out.u32(count).u32(2).u64(0);
+                    out.u32(count).u32(if stable == 0 { 0 } else { 2 }).u64(self.verifier);
                     Ok(())
                 })
             }
@@ -1110,8 +1123,13 @@ impl Shared {
             }),
             21 => self.node_of(handle).and_then(|node| {
                 let n = state.vol()?.node(node)?;
+                // Now it is with the drive, whose cache the flush thread
+                // empties. A Mac's own disk promises no more for an fsync, and
+                // macOS asks for this about five times for each small file:
+                // emptying the cache every time makes a copy ten times slower.
+                state.vol()?.write_back()?;
                 self.change(state, node, Some(n), out);
-                out.u64(0);
+                out.u64(self.verifier);
                 Ok(())
             }),
             // links and devices
@@ -1336,7 +1354,13 @@ impl SetAttributes {
 
 impl State {
     fn vol(&mut self) -> Reply<&mut RawVolume> {
-        self.vol.as_mut().ok_or(Fail(status::NXIO))
+        let vol = self.vol.as_mut().ok_or(Fail(status::NXIO))?;
+        // Some answers are still known without it, and would only hide that
+        // the drive is lost.
+        match vol.loss() {
+            Some(e) => Err(e.into()),
+            None => Ok(vol),
+        }
     }
 
     /// Call before every change.
@@ -1368,13 +1392,23 @@ impl State {
         result
     }
 
-    fn save_if_due(&mut self) -> Result<()> {
+    /// Everything is safe afterwards and the volume marked clean.
+    fn save(&mut self) -> Result<()> {
         use crate::Volume;
-        let Some(vol) = &mut self.vol else { return Ok(()) };
-        if self.last_change.elapsed() >= QUIET {
+        if let Some(vol) = self.vol.as_mut().filter(|_| self.changed) {
             vol.commit()?;
             self.changed = false;
-        } else if self.last_flush.elapsed() >= FLUSH_EVERY {
+        }
+        Ok(())
+    }
+
+    fn save_if_due(&mut self) -> Result<()> {
+        use crate::Volume;
+        if self.last_change.elapsed() >= QUIET {
+            return self.save();
+        }
+        let Some(vol) = &mut self.vol else { return Ok(()) };
+        if self.last_flush.elapsed() >= FLUSH_EVERY {
             // Still busy: write everything out, but stay marked as in use.
             vol.begin()?;
             self.last_flush = Instant::now();

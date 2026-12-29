@@ -21,6 +21,8 @@ const INVAL: u32 = 22;
 const NOTEMPTY: u32 = 66;
 const STALE: u32 = 70;
 const BADHANDLE: u32 = 10001;
+const UNSTABLE: u32 = 0;
+const FILE_SYNC: u32 = 2;
 
 type Handle = Vec<u8>;
 
@@ -186,15 +188,29 @@ impl Client {
     }
 
     fn write(&mut self, h: &Handle, offset: u64, data: &[u8]) -> std::result::Result<(), u32> {
-        let len = num(data.len() as u32);
-        let mut a =
-            self.nfs(7, &[opaque(h), offset.to_be_bytes().to_vec(), len, num(0), opaque(data)])?;
+        let (stable, _) = self.write_as(h, offset, data, UNSTABLE)?;
+        assert_eq!(stable, UNSTABLE, "it is only in memory");
+        Ok(())
+    }
+
+    /// How safe it is said to be, and the verifier.
+    fn write_as(&mut self, h: &Handle, offset: u64, data: &[u8], stable: u32)
+        -> std::result::Result<(u32, u64), u32> {
+        let (at, len) = (offset.to_be_bytes().to_vec(), num(data.len() as u32));
+        let mut a = self.nfs(7, &[opaque(h), at, len, num(stable), opaque(data)])?;
         a.wcc();
         assert_eq!(a.u32(), data.len() as u32);
-        a.u32();
-        a.u64();
+        let out = (a.u32(), a.u64());
         a.end();
-        Ok(())
+        Ok(out)
+    }
+
+    fn commit(&mut self, h: &Handle) -> std::result::Result<u64, u32> {
+        let mut a = self.nfs(21, &[opaque(h), vec![0; 12]])?;
+        a.wcc();
+        let verifier = a.u64();
+        a.end();
+        Ok(verifier)
     }
 
     fn read(&mut self, h: &Handle, offset: u64, len: u32) -> std::result::Result<(Vec<u8>, bool), u32> {
@@ -469,7 +485,8 @@ fn exclusive_creation_can_be_repeated_by_its_author_only() {
 fn a_damaged_volume_is_served_read_only() {
     let fx = Fixture::new();
     let (s, mut c, root) = serve(&fx);
-    c.create(&root, "a").unwrap();
+    let a = c.create(&root, "a").unwrap();
+    c.commit(&a).unwrap();
     // Copy the disk half way through a change: the dirty mark must be there.
     let pulled = fx.dir.path().join("pulled.img");
     std::fs::copy(&fx.image, &pulled).unwrap();
@@ -659,7 +676,8 @@ fn a_failed_save_is_not_repeated_at_once() {
     let fx = Fixture::new();
     // On such a drive a file record is part of a sector, so it is read first.
     let (s, mut c, root, drive) = serve_watched(&fx, Some(4096));
-    c.create(&root, "a").unwrap();
+    let a = c.create(&root, "a").unwrap();
+    c.commit(&a).unwrap(); // or it would still be known
     let mft = fx.mft();
     *drive.bad.lock().unwrap() = Some(mft..mft + 4096);
     s.forget_cache();
@@ -672,5 +690,93 @@ fn a_failed_save_is_not_repeated_at_once() {
     *drive.bad.lock().unwrap() = None;
     s.stop().unwrap();
     assert!(!fx.reopened().read_only);
+    assert_eq!(names(&mut *fx.open(), "/"), ["a"]);
+}
+
+fn on_drive(fx: &Fixture, data: &[u8]) -> bool {
+    std::fs::read(&fx.image).unwrap().windows(data.len()).step_by(512).any(|w| w == data)
+}
+
+/// In 0.2.3 every write was called safe, whatever the drive had made of it.
+#[test]
+fn writes_are_only_called_safe_when_they_are() {
+    let fx = Fixture::new();
+    let (s, mut c, root) = serve(&fx);
+    let f = c.create(&root, "a").unwrap();
+    let data = [pattern(8192, 1), pattern(8192, 2), pattern(8192, 3)];
+    let (stable, verifier) = c.write_as(&f, 0, &data[0], UNSTABLE).unwrap();
+    assert_eq!(stable, UNSTABLE);
+    assert!(!on_drive(&fx, &data[0]));
+    assert_eq!(c.commit(&f).unwrap(), verifier);
+    assert!(on_drive(&fx, &data[0]));
+    // who asks for more gets more
+    for (i, how) in [(1, 1), (2, FILE_SYNC)] {
+        let (stable, same) = c.write_as(&f, i * 8192, &data[i as usize], how).unwrap();
+        assert_eq!((stable, same), (FILE_SYNC, verifier));
+        assert!(on_drive(&fx, &data[i as usize]));
+    }
+    s.stop().unwrap();
+    // Another server knows nothing of what this one held, and says so.
+    let (_s, mut c, root) = serve(&fx);
+    let f = c.lookup(&root, "a").unwrap();
+    assert!(c.read_all(&f) == data.concat());
+    assert_ne!(c.commit(&f).unwrap(), verifier);
+}
+
+/// Accepted long ago, refused now: whoever asks whether it is safe has to
+/// learn of it.
+#[test]
+fn a_refused_write_is_reported_by_the_commit() {
+    let fx = Fixture::new();
+    let (s, mut c, root, drive) = serve_watched(&fx, None);
+    let f = c.create(&root, "a.bin").unwrap();
+    c.commit(&f).unwrap();
+    drive.refuse_writes.store(true, SeqCst);
+    c.write(&f, 0, &pattern(100_000, 1)).unwrap();
+    assert_eq!(c.commit(&f).unwrap_err(), IO);
+    assert_eq!(drive.refused().len(), 3);
+    // It would work again. What is missing stays missing.
+    drive.refuse_writes.store(false, SeqCst);
+    let asked = drive.total();
+    assert_eq!(c.commit(&f).unwrap_err(), IO);
+    assert_eq!(c.write(&f, 0, b"x").unwrap_err(), IO);
+    assert_eq!(s.stop().unwrap_err().code, "unsaved");
+    assert_eq!(drive.total(), asked);
+    assert_eq!(fx.reopened().read_only_reason, Some("unclean"));
+}
+
+/// The same without anybody asking: the next request fails, whatever it is.
+#[test]
+fn a_refused_write_is_reported_without_a_commit() {
+    let fx = Fixture::new();
+    let (s, mut c, root, drive) = serve_watched(&fx, None);
+    let f = c.create(&root, "a.bin").unwrap();
+    c.write(&f, 0, &pattern(100_000, 1)).unwrap();
+    drive.refuse_writes.store(true, SeqCst);
+    std::thread::sleep(Duration::from_millis(1800));
+    assert_eq!(c.getattr(&root).unwrap_err(), IO);
+    assert_eq!(drive.refused().len(), 3);
+    assert_eq!(s.failure().unwrap().code, "unsaved");
+    assert_eq!(s.stop().unwrap_err().code, "unsaved");
+}
+
+/// macOS does not say that it unmounts, it only hangs up. Finder shows the
+/// drive as ejected then, so what is held cannot wait for the quiet second.
+#[cfg(target_os = "macos")]
+#[test]
+fn hanging_up_saves_at_once() {
+    let fx = Fixture::new();
+    let (_s, mut c, root, drive) = serve_watched(&fx, None);
+    // no waiting for the real disk, which may be busy with other tests
+    *drive.flush_errno.lock().unwrap() = libc::ENOTSUP;
+    drive.refuse_flush.store(true, SeqCst);
+    c.create(&root, "a").unwrap();
+    let changed = std::time::Instant::now();
+    assert_eq!(fx.reopened().read_only_reason, Some("unclean"));
+    drop(c);
+    while fx.reopened().read_only {
+        assert!(changed.elapsed() < Duration::from_millis(900), "left to the timer");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(names(&mut *fx.open(), "/"), ["a"]);
 }

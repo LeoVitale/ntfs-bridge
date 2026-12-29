@@ -58,6 +58,7 @@ extern "C" {
     fn nb_volume_info(v: *mut NbVol, info: *mut NbInfo) -> c_int;
     fn nb_begin(v: *mut NbVol) -> c_int;
     fn nb_commit(v: *mut NbVol) -> c_int;
+    fn nb_write_back(v: *mut NbVol) -> c_int;
     fn nb_lookup(v: *mut NbVol, path: *const c_char, st: *mut NbStat) -> c_int;
     fn nb_list(v: *mut NbVol, path: *const c_char, cb: DirCb, ctx: *mut c_void) -> c_int;
     fn nb_read(v: *mut NbVol, path: *const c_char, cb: SinkCb, ctx: *mut c_void) -> c_int;
@@ -185,6 +186,12 @@ impl RawVolume {
             GONE => Some(Error::new("disconnected", "the drive is gone")),
             _ => Some(unsaved()),
         }
+    }
+
+    /// Hands all changes to the drive, which may still keep them in its own
+    /// cache until the next `begin` or `commit`.
+    pub fn write_back(&mut self) -> Result<()> {
+        self.check(unsafe { nb_write_back(self.ptr()) })
     }
 
     pub fn is_connected(&self) -> bool {

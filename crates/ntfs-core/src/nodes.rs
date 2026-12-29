@@ -48,6 +48,7 @@ extern "C" {
     fn nb_set_times(v: *mut NbVol, node: u64, modified: i64, accessed: i64) -> c_int;
     fn nb_create_at(v: *mut NbVol, dir: u64, name: *const c_char, is_dir: c_int, out: *mut u64)
         -> c_int;
+    fn nb_save(v: *mut NbVol) -> c_int;
     fn nb_remove_at(v: *mut NbVol, dir: u64, name: *const c_char) -> c_int;
     fn nb_move_at(
         v: *mut NbVol,
@@ -199,6 +200,9 @@ impl RawVolume {
         if target_is_dir && !self.children(target)?.is_empty() {
             return Err(Error::new("not_empty", to));
         }
+        // This is how programs save a document. After a power cut one of the two
+        // has to be there, so the new one is safe before the old one goes.
+        self.check(unsafe { nb_save(self.ptr()) })?;
         // Set the old one aside instead of deleting it, to undo on failure.
         let aside = self.unused_name(to_dir)?;
         self.move_at(to_dir, &old, to_dir, &aside)?;

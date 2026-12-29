@@ -13,8 +13,10 @@ fn main() {
         .expect("vendored ntfs-3g sources")
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|e| e == "c"));
-    cc::Build::new()
-        .files(sources)
+    // bridge.c puts its own function in the place of this one.
+    let (security, sources): (Vec<_>, Vec<_>) = sources.partition(|p| p.ends_with("security.c"));
+    let mut library = cc::Build::new();
+    library
         .define("HAVE_CONFIG_H", None)
         .define("_FILE_OFFSET_BITS", "64")
         .define("_GNU_SOURCE", None)
@@ -22,14 +24,20 @@ fn main() {
         .include("csrc")
         .include("vendor/ntfs-3g/include/ntfs-3g")
         .flag_if_supported("-fno-strict-aliasing")
-        .warnings(false)
-        .compile("ntfs3g");
+        .warnings(false);
+    let security = library
+        .clone()
+        .files(security)
+        .define("ntfs_open_secure", "ntfs_open_secure_strictly")
+        .compile_intermediates();
+    library.files(sources).objects(security).compile("ntfs3g");
     let mut bridge = cc::Build::new();
     if std::env::var("CARGO_FEATURE_FAULTS").is_ok() {
         bridge.define("NB_FAULTS", None);
     }
     bridge
         .file("csrc/bridge.c")
+        .file("csrc/blocks.c")
         .define("HAVE_CONFIG_H", None)
         .define("_FILE_OFFSET_BITS", "64")
         .define("_GNU_SOURCE", None)

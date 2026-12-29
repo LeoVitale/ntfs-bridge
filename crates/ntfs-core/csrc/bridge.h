@@ -49,9 +49,16 @@ int nb_state(nb_vol *v);
 int nb_volume_info(nb_vol *v, nb_info *info);
 
 /* Bracket every group of changes. The volume carries the NTFS dirty flag in
- * between, so Windows checks it if the drive is pulled out half way. */
+ * between, so Windows checks it if the drive is pulled out half way. Changes
+ * are held in memory for a while: either call makes all of them so far safe,
+ * and nb_begin may be repeated for that. */
 int nb_begin(nb_vol *v);
 int nb_commit(nb_vol *v);
+/* Hands the changes to the drive, which may still keep them in its cache: what
+ * fsync does on a Mac's own disk. */
+int nb_write_back(nb_vol *v);
+/* Makes all changes safe, without a word on whether more follow. */
+int nb_save(nb_vol *v);
 
 int nb_lookup(nb_vol *v, const char *path, nb_stat *st);
 int nb_list(nb_vol *v, const char *path, nb_dir_cb cb, void *ctx);
