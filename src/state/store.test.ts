@@ -98,6 +98,90 @@ describe("drive lifecycle", () => {
   });
 });
 
+describe("two drives", () => {
+  beforeEach(async () => {
+    gateway.drives = [...gateway.drives, { id: "d2", name: "Backup", total: 1, free: 1, external: true }];
+    await gateway.openDrive("d2", false);
+    gateway.calls = [];
+  });
+
+  it.each(["unsaved", "disconnected"])("only closes the one that failed to eject (%s)", async (code) => {
+    gateway.failNext = failure(code);
+    await state().eject("d2");
+    expect(state().driveId).toBe("d1");
+    expect(gateway.calls).not.toContain("forget d1");
+    expect([...gateway.open]).toEqual(["d1"]);
+    expect(state().notice?.tone).toBe("error");
+    await state().openFolder("/Docs");
+    expect(state().path).toBe("/Docs");
+  });
+
+  it("leaves the one on screen alone when the other fails under Finder", () => {
+    state().driveLost({ drive: "d2", name: "Backup" });
+    expect(state().driveId).toBe("d1");
+    expect(state().notice?.text).toContain("incompletos");
+  });
+
+  it("still tells of lost files when the answer comes after moving on", async () => {
+    gateway.failNext = failure("unsaved");
+    const late = state().reload();
+    await state().openDrive("d2");
+    await late;
+    expect(state().driveId).toBe("d2");
+    expect(state().entries).toHaveLength(2);
+    expect(state().notice?.text).toContain("incompletos");
+  });
+});
+
+describe("a failure heard of twice", () => {
+  const event = () => state().driveLost({ drive: "d1", name: "Viagem" });
+  const copy = async () => {
+    gateway.failNext = failure("unsaved");
+    await state().copyToDrive(["/pc/x"]);
+  };
+
+  const read = () => {
+    expect(state().notice?.text).toContain("incompletos");
+    state().dismissNotice();
+  };
+
+  it("is told once when the copy says it first", async () => {
+    await copy();
+    read();
+    event();
+    expect(state().notice).toBeNull();
+  });
+
+  it("is told once when the event comes during the copy", async () => {
+    gateway.copyToDrive = async () => {
+      event();
+      read();
+      throw failure("unsaved");
+    };
+    await state().copyToDrive(["/pc/x"]);
+    expect(state().driveId).toBeNull();
+    expect(state().notice).toBeNull();
+  });
+
+  it("is not taken for a mere disconnect while the event is on its way", async () => {
+    // The app has let go of the drive already.
+    gateway.open.delete("d1");
+    const forget = gateway.forgetDrive.bind(gateway);
+    gateway.forgetDrive = async (id) => (event(), forget(id));
+    await state().reload();
+    expect(state().driveId).toBeNull();
+    expect(state().notice?.text).toContain("incompletos");
+  });
+
+  it("is told again if it happens again", async () => {
+    await copy();
+    read();
+    await state().openDrive("d1");
+    await copy();
+    read();
+  });
+});
+
 describe("copying", () => {
   it("reports progress and refreshes the list", async () => {
     gateway.hold = true;
@@ -157,6 +241,13 @@ describe("changing items", () => {
     expect([...state().selected]).toEqual(["Nova"]);
     expect(await state().rename("Nova", "Velha")).toBeNull();
     expect([...state().selected]).toEqual(["Velha"]);
+  });
+
+  it("closes the drive if that is where it fails", async () => {
+    gateway.failNext = failure("unsaved");
+    expect(await state().createFolder("Nova")).toBeNull();
+    expect(state().driveId).toBeNull();
+    expect(state().notice?.text).toContain("incompletos");
   });
 
   it("returns the reason when the drive refuses", async () => {
