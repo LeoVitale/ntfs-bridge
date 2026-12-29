@@ -33,6 +33,8 @@ int blocks_pretend(struct blocks *b, const void *buf, s64 count, s64 off);
 
 /* NB_ALIVE and so on. */
 int blocks_state(const struct blocks *b);
+/* Lost because it is not there any more, and not because it refused. */
+int blocks_gone(const struct blocks *b);
 /* Something was written since the last completed flush. */
 int blocks_unsaved(const struct blocks *b);
 /* For how many seconds. */

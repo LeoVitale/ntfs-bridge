@@ -60,6 +60,14 @@ impl Fixture {
         cluster * u64::from_le_bytes(boot[0x30..0x38].try_into().unwrap())
     }
 
+    /// Where the copy of its first records is.
+    pub fn mirror(&self) -> u64 {
+        use std::os::unix::fs::FileExt;
+        let mut place = [0; 8];
+        File::open(&self.image).unwrap().read_exact_at(&mut place, 0x38).unwrap();
+        u64::from_le_bytes(place) * 4096
+    }
+
     /// Where the bitmap of clusters starts. Its record is the seventh, and
     /// attribute 0x80 there says where it is.
     pub fn bitmap(&self) -> u64 {
@@ -137,6 +145,8 @@ pub struct Rig {
     pub bad: Mutex<Option<Range<u64>>>,
     /// Pulled out.
     pub gone: Mutex<bool>,
+    /// Pulled out as soon as this place is read.
+    pub gone_at: Mutex<Option<u64>>,
 }
 
 impl Rig {
@@ -146,7 +156,11 @@ impl Rig {
             Access::Write { offset, data } => (Ask::Write, offset, data.len()),
             Access::Flush => (Ask::Flush, 0, 0),
         };
-        let gone = *self.gone.lock().unwrap();
+        let place = self.gone_at.lock().unwrap().filter(|_| ask == Ask::Read);
+        let here = place.is_some_and(|p| (offset..offset + len as u64).contains(&p));
+        let mut gone = self.gone.lock().unwrap();
+        *gone |= here;
+        let gone = *gone;
         let refused = gone || match ask {
             Ask::Read => self
                 .bad

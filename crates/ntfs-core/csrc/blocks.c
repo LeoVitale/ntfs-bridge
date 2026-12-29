@@ -78,6 +78,7 @@ struct blocks {
 	int next_bad;
 
 	int lost;    /* gone, or given up on. Nothing reaches it any more. */
+	int gone;    /* that is why */
 	int unsaved; /* writes since the last completed flush */
 	int early;   /* early ones have reached the device since then */
 	time_t since; /* the first of those */
@@ -139,10 +140,11 @@ static int may_access(struct blocks *b, int what, const void *buf, s64 count,
 	return 1;
 }
 
+/* Once lost, it is we who refuse, with the same error. */
 static void note_error(struct blocks *b)
 {
-	if (errno == ENXIO || errno == ENODEV)
-		b->lost = 1;
+	if (!b->lost && (errno == ENXIO || errno == ENODEV))
+		b->lost = b->gone = 1;
 }
 
 /* All of it or -1. */
@@ -232,8 +234,10 @@ static int device_flush(struct blocks *b)
 	if (ret && (errno == ENOTSUP || errno == ENOTTY || errno == EINVAL))
 		ret = 0;
 #endif
-	if (ret)
+	if (ret) {
+		note_error(b);
 		b->lost = 1;
+	}
 	return ret ? -1 : 0;
 }
 
@@ -804,6 +808,11 @@ void blocks_close(struct blocks *b)
 int blocks_state(const struct blocks *b)
 {
 	return !b->lost ? NB_ALIVE : b->unsaved ? NB_UNSAVED : NB_GONE;
+}
+
+int blocks_gone(const struct blocks *b)
+{
+	return b->gone;
 }
 
 int blocks_unsaved(const struct blocks *b)

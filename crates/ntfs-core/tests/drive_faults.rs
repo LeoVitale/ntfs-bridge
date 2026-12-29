@@ -59,6 +59,65 @@ fn losing_an_idle_drive_is_only_a_disconnect() {
     assert!(!fx.reopened().read_only);
 }
 
+/// The same if a change is what finds out: it was never accepted.
+#[test]
+fn a_change_after_losing_an_idle_drive() {
+    // The mark is in two places. Among large sectors each has to be read before
+    // it can be written, and the drive may still be there for the first.
+    for (sector, half_way) in [(None, false), (Some(4096), false), (Some(4096), true)] {
+        let fx = Fixture::new();
+        let (mut v, drive) = fx.open_watched(sector);
+        v.begin().unwrap();
+        v.mkdir("/a").unwrap();
+        v.commit().unwrap();
+        if sector.is_some() {
+            v.forget_cache();
+        }
+        if half_way {
+            *drive.gone_at.lock().unwrap() = Some(fx.mirror());
+        } else {
+            *drive.gone.lock().unwrap() = true;
+        }
+        assert_eq!(v.begin().unwrap_err().code, "disconnected", "{sector:?} {half_way}");
+        assert_eq!(v.loss().unwrap().code, "disconnected");
+        let asked = drive.total();
+        assert_eq!(v.begin().unwrap_err().code, "disconnected");
+        assert_eq!(v.mkdir("/b").unwrap_err().code, "disconnected");
+        assert_ne!(Box::new(v).close().err().map(|e| e.code), Some("unsaved"));
+        assert_eq!(drive.total(), asked);
+        assert!(!fx.reopened().read_only);
+        assert_eq!(names(&mut *fx.open(), "/"), ["a"]);
+    }
+}
+
+/// Still there, so nobody pulled it out. Finder has accepted by then what it
+/// is about to write.
+#[test]
+fn a_change_on_an_idle_drive_that_refuses() {
+    for flush in [true, false] {
+        let fx = Fixture::new();
+        let (mut v, drive) = fx.open_watched(None);
+        let refuse = if flush { &drive.refuse_flush } else { &drive.refuse_writes };
+        refuse.store(true, SeqCst);
+        assert_eq!(v.begin().unwrap_err().code, "unsaved");
+        assert_eq!(v.mkdir("/a").unwrap_err().code, "unsaved");
+        assert_eq!(Box::new(v).close().unwrap_err().code, "unsaved");
+    }
+}
+
+#[test]
+fn a_change_after_losing_a_drive_with_unsaved_ones() {
+    let fx = Fixture::new();
+    let (mut v, drive) = fx.open_watched(None);
+    v.begin().unwrap();
+    v.mkdir("/a").unwrap();
+    *drive.gone.lock().unwrap() = true;
+    assert_eq!(v.begin().unwrap_err().code, "unsaved");
+    assert_eq!(v.mkdir("/b").unwrap_err().code, "unsaved");
+    assert_eq!(Box::new(v).close().unwrap_err().code, "unsaved");
+    assert_eq!(fx.reopened().read_only_reason, Some("unclean"));
+}
+
 /// Some USB adapters have no cache, and that is no failure.
 #[cfg(target_os = "macos")]
 #[test]

@@ -623,17 +623,23 @@ int nb_volume_info(nb_vol *v, nb_info *info)
  * it. So the mark is safe before the first of them can reach the device. */
 int nb_begin(nb_vol *v)
 {
-	int ret;
+	struct blocks *b = BLOCKS(v->vol);
+	int idle = !blocks_unsaved(b);
+	int ret = 0;
 
 	errno = 0;
 	if (NVolReadOnly(v->vol))
 		return -EROFS;
 	if (!v->marked && ntfs_volume_write_flags(v->vol, v->vol->flags |
 							  VOLUME_IS_DIRTY))
-		return neg_errno();
-	ret = save(v->vol);
+		ret = neg_errno();
+	if (!ret)
+		ret = save(v->vol);
 	if (!ret)
 		v->marked = 1;
+	else if (idle && blocks_gone(b))
+		/* Only the mark is missing, and nobody's change. */
+		blocks_give_up(b);
 	return ret;
 }
 
