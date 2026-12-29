@@ -1,18 +1,45 @@
 //! Open drives, and the single transfer that may be running.
 
 use ntfs_core::{Control, Error, OpenMode, Progress, Result, Volume};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-type Shared = Arc<Mutex<Option<Box<dyn Volume>>>>;
+/// One opening of a drive. Whoever takes it out of `Sessions::open` is the one
+/// who tells the person how it ended.
+#[derive(Default)]
+struct Slot {
+    name: OnceLock<String>,
+    /// None before it is open and after it is closed.
+    volume: Mutex<Option<Box<dyn Volume>>>,
+}
+
+/// A drive that failed while the app was not asking anything of it, with files
+/// on it that may be incomplete.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Lost {
+    pub drive: String,
+    /// Empty if the drive has none, or failed before we knew it.
+    pub name: String,
+}
+
+type Left = Box<dyn FnOnce(Result<()>) + Send>;
 
 #[derive(Default)]
 pub struct Sessions {
-    open: Mutex<HashMap<String, Shared>>,
+    /// Locked only to look something up. Waiting for a drive with it would
+    /// hold up all the others, and the window.
+    open: Mutex<HashMap<String, Arc<Slot>>>,
     busy: AtomicBool,
     cancel: AtomicBool,
+}
+
+impl Slot {
+    fn name(&self) -> String {
+        self.name.get().cloned().unwrap_or_default()
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -20,76 +47,121 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Sessions {
-    pub fn open(&self, id: &str, mode: OpenMode) -> Result<()> {
+    /// `lost` runs if the drive fails later on, once it is closed here.
+    pub fn open(
+        self: &Arc<Self>,
+        id: &str,
+        mode: OpenMode,
+        lost: impl FnOnce(Lost) + Send + 'static,
+    ) -> Result<()> {
         // A drive already open for reading is released before a forced open.
         if mode == OpenMode::ForceWrite {
             self.close(id)?;
         }
-        let shared = lock(&self.open).entry(id.to_owned()).or_default().clone();
-        let mut slot = lock(&shared);
-        // Ejected from Finder or unplugged since: start over. But if files may
-        // be incomplete, say so once instead of hiding it behind a fresh start.
-        match slot.as_mut().map(|v| v.info()) {
-            Some(Err(e)) if e.code == "unsaved" => {
-                *slot = None;
-                drop(slot);
-                lock(&self.open).remove(id);
-                return Err(e);
-            }
-            Some(Err(_)) => *slot = None,
-            _ => {}
-        }
-        if slot.is_none() {
-            match ntfs_core::open_drive(id, mode) {
-                Ok(v) => *slot = Some(v),
-                Err(e) => {
-                    lock(&self.open).remove(id);
-                    return Err(e);
+        self.open_with(id, |left| ntfs_core::open_drive(id, mode, left), lost)
+    }
+
+    fn open_with(
+        self: &Arc<Self>,
+        id: &str,
+        open: impl FnOnce(Left) -> Result<Box<dyn Volume>>,
+        lost: impl FnOnce(Lost) + Send + 'static,
+    ) -> Result<()> {
+        loop {
+            let slot = lock(&self.open).entry(id.to_owned()).or_default().clone();
+            let mut volume = lock(&slot.volume);
+            if let Some(v) = volume.as_mut() {
+                if v.info().is_ok() {
+                    return Ok(());
+                }
+                // Ejected from Finder or unplugged since: start over. But if
+                // files may be incomplete, say so once instead of hiding it
+                // behind a fresh start.
+                let closed = volume.take().map_or(Ok(()), |v| v.close());
+                self.take(id, &slot);
+                match closed {
+                    Err(e) if e.code == "unsaved" => return Err(e),
+                    _ => continue,
                 }
             }
+            // Closed while we waited for it.
+            if !lock(&self.open).get(id).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
+                continue;
+            }
+            let left = {
+                let (sessions, id, slot) = (self.clone(), id.to_owned(), Arc::downgrade(&slot));
+                move |how: Result<()>| {
+                    if let Some(slot) = slot.upgrade() {
+                        sessions.left(id, &slot, how, lost);
+                    }
+                }
+            };
+            return match open(Box::new(left)) {
+                Ok(mut v) => {
+                    let _ = slot.name.set(v.info().map(|i| i.label).unwrap_or_default());
+                    *volume = Some(v);
+                    Ok(())
+                }
+                Err(e) => {
+                    self.take(id, &slot);
+                    Err(e)
+                }
+            };
         }
-        Ok(())
+    }
+
+    /// The drive went away without the app asking for it. If nothing is
+    /// missing, the next look at it finds out.
+    fn left(&self, id: String, slot: &Arc<Slot>, how: Result<()>, lost: impl FnOnce(Lost)) {
+        let failed = how.is_err_and(|e| e.code == "unsaved");
+        if !failed || !self.take(&id, slot) {
+            return;
+        }
+        lost(Lost { drive: id, name: slot.name() });
+        // Someone may still be using it, or only just be putting it in here.
+        let volume = lock(&slot.volume).take();
+        drop(volume);
+    }
+
+    fn slot(&self, id: &str) -> Option<Arc<Slot>> {
+        lock(&self.open).get(id).cloned()
+    }
+
+    /// False if someone else has taken this opening out already.
+    fn take(&self, id: &str, slot: &Arc<Slot>) -> bool {
+        let mut open = lock(&self.open);
+        let there = open.get(id).is_some_and(|s| Arc::ptr_eq(s, slot));
+        if there {
+            open.remove(id);
+        }
+        there
     }
 
     pub fn with<T>(&self, id: &str, f: impl FnOnce(&mut dyn Volume) -> Result<T>) -> Result<T> {
-        let slot = lock(&self.open).get(id).cloned();
-        let slot = slot.ok_or_else(|| Error::new("not_open", id))?;
-        let mut slot = lock(&slot);
-        let volume = slot.as_mut().ok_or_else(|| Error::new("not_open", id))?;
+        let slot = self.slot(id).ok_or_else(|| Error::new("not_open", id))?;
+        let mut volume = lock(&slot.volume);
+        let volume = volume.as_mut().ok_or_else(|| Error::new("not_open", id))?;
         f(volume.as_mut())
     }
 
     /// Fails with `busy`, and stays open, while another program uses it. After
     /// any other failure it is closed, but not everything was saved.
     pub fn close(&self, id: &str) -> Result<()> {
-        let detached = self.with(id, |v| v.detach());
-        match &detached {
-            Err(e) if e.code == "not_open" => return Ok(()),
-            Err(e) if e.code == "busy" => return detached,
-            _ => {}
-        }
-        let slot = lock(&self.open).remove(id);
-        let closed = slot.and_then(|s| lock(&s).take()).map_or(Ok(()), |v| v.close());
-        detached.and(closed)
+        self.release(id).map(drop)
     }
 
-    /// Lets go of the drives that failed with changes still unsaved, maybe
-    /// while only Finder was using them, and returns which. Asking does not
-    /// touch the drive.
-    pub fn take_failed(&self) -> Vec<String> {
-        let mut open = lock(&self.open);
-        let failed = |slot: &Shared| {
-            // Whoever is using it right now gets to know by themselves.
-            slot.try_lock().is_ok_and(|mut slot| {
-                slot.as_mut().is_some_and(|v| v.info().is_err_and(|e| e.code == "unsaved"))
-            })
-        };
-        let ids: Vec<String> =
-            open.iter().filter(|(_, slot)| failed(slot)).map(|(id, _)| id.clone()).collect();
-        let slots: Vec<_> = ids.iter().filter_map(|id| open.remove(id)).collect();
-        drop(open);
-        drop(slots);
-        ids
+    /// Like `close`. False if it was not open.
+    fn release(&self, id: &str) -> Result<bool> {
+        let Some(slot) = self.slot(id) else { return Ok(false) };
+        let mut volume = lock(&slot.volume);
+        let Some(v) = volume.as_mut() else { return Ok(false) };
+        let detached = v.detach();
+        if detached.as_ref().is_err_and(|e| e.code == "busy") {
+            return detached.map(|()| true);
+        }
+        self.take(id, &slot);
+        let closed = volume.take().map_or(Ok(()), |v| v.close());
+        detached.and(closed).map(|()| true)
     }
 
     fn ids(&self) -> Vec<String> {
@@ -103,8 +175,10 @@ impl Sessions {
     /// Before quitting. The first drive in use stops it.
     pub fn release_all(&self) -> Result<()> {
         for id in self.ids() {
-            self.close(&id)?;
-            ntfs_core::hand_back(&id);
+            // One that just failed is better left alone, and is not here.
+            if self.release(&id)? {
+                ntfs_core::hand_back(&id);
+            }
         }
         Ok(())
     }
@@ -114,9 +188,9 @@ impl Sessions {
     pub fn close_all(&self) {
         for id in self.ids() {
             let slot = lock(&self.open).remove(&id);
-            let closed = slot.and_then(|s| lock(&s).take()).map_or(Ok(()), |v| v.close());
+            let closed = slot.and_then(|s| lock(&s.volume).take()).map(|v| v.close());
             // A drive that just failed is better left alone.
-            if closed.is_ok() {
+            if closed.is_some_and(|c| c.is_ok()) {
                 ntfs_core::hand_back(&id);
             }
         }
@@ -171,6 +245,226 @@ impl<F: Fn(&Progress)> Control for Reporter<'_, F> {
         if done || last.is_none_or(|t| t.elapsed() > Duration::from_millis(50)) {
             *last = Some(Instant::now());
             (self.report)(p);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ntfs_core::{Entry, VolumeInfo};
+    use std::io::Read;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::mpsc::{channel, Receiver};
+
+    /// Stands in for a drive. The names used here are none that a system would
+    /// give to a real one, so nothing is ever asked of the system.
+    #[derive(Default)]
+    struct Drive {
+        /// Answers nothing while the test holds it.
+        stuck: Mutex<()>,
+        asked: AtomicUsize,
+        failure: Mutex<Option<&'static str>>,
+        gone: AtomicBool,
+    }
+
+    impl Drive {
+        fn failing(code: &'static str) -> Arc<Self> {
+            let drive = Self::default();
+            *lock(&drive.failure) = Some(code);
+            Arc::new(drive)
+        }
+
+        fn ask(&self) -> Result<()> {
+            self.asked.fetch_add(1, SeqCst);
+            drop(lock(&self.stuck));
+            lock(&self.failure).map_or(Ok(()), |code| Err(Error::new(code, "")))
+        }
+    }
+
+    struct Fake(Arc<Drive>);
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.0.gone.store(true, SeqCst);
+        }
+    }
+
+    impl Volume for Fake {
+        fn info(&mut self) -> Result<VolumeInfo> {
+            self.0.ask()?;
+            let (label, total, free) = ("Viagem".to_owned(), 0, 0);
+            Ok(VolumeInfo { label, total, free, read_only: false, read_only_reason: None, location: None })
+        }
+        fn list(&mut self, _: &str) -> Result<Vec<Entry>> {
+            self.0.ask().map(|()| Vec::new())
+        }
+        fn detach(&mut self) -> Result<()> {
+            self.0.ask()
+        }
+        fn close(self: Box<Self>) -> Result<()> {
+            self.0.ask()
+        }
+        fn stat(&mut self, _: &str) -> Result<Entry> {
+            unreachable!()
+        }
+        fn read(&mut self, _: &str, _: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+            unreachable!()
+        }
+        fn mkdir(&mut self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn write_new(&mut self, _: &str, _: u64, _: i64, _: &mut dyn Read) -> Result<()> {
+            unreachable!()
+        }
+        fn rename(&mut self, _: &str, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn remove(&mut self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    /// What the engine calls when the drive leaves, and what the person hears.
+    fn open(s: &Arc<Sessions>, id: &str, drive: &Arc<Drive>) -> Result<(Option<Left>, Receiver<Lost>)> {
+        let (tell, told) = channel();
+        let mut kept = None;
+        let volume = Box::new(Fake(drive.clone()));
+        s.open_with(
+            id,
+            |left| {
+                kept = Some(left);
+                Ok(volume)
+            },
+            move |lost| tell.send(lost).unwrap(),
+        )?;
+        Ok((kept, told))
+    }
+
+    fn unsaved() -> Result<()> {
+        Err(Error::new("unsaved", ""))
+    }
+
+    fn lost(drive: &str, name: &str) -> Lost {
+        Lost { drive: drive.into(), name: name.into() }
+    }
+
+    /// Fails where the real thing would hang.
+    fn at_once<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (done, result) = channel();
+        std::thread::spawn(move || done.send(f()));
+        result.recv_timeout(Duration::from_secs(3)).expect("waits for the other drive")
+    }
+
+    #[test]
+    fn a_stuck_drive_does_not_hold_up_the_others() {
+        type Way = fn(&Arc<Sessions>, Left);
+        let ways: [(&str, Way); 4] = [
+            ("listing", |s, _| drop(s.with("a", |v| v.list("/")))),
+            ("ejecting", |s, _| drop(s.close("a"))),
+            ("opening again", |s, _| drop(open(s, "a", &Arc::default()))),
+            ("failing", |s, left| {
+                let busy = s.clone();
+                let user = std::thread::spawn(move || drop(busy.with("a", |v| v.list("/"))));
+                std::thread::sleep(Duration::from_millis(50));
+                left(unsaved());
+                user.join().unwrap();
+            }),
+        ];
+        for (what, way) in ways {
+            let (s, stuck) = (Arc::new(Sessions::default()), Arc::new(Drive::default()));
+            let (left, _told) = open(&s, "a", &stuck).unwrap();
+            let asked = stuck.asked.load(SeqCst);
+            let hold = lock(&stuck.stuck);
+            let waiting = {
+                let s = s.clone();
+                std::thread::spawn(move || way(&s, left.unwrap()))
+            };
+            while stuck.asked.load(SeqCst) == asked {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let (one, two) = (s.clone(), s.clone());
+            at_once(move || one.has_open_drives());
+            at_once(move || {
+                open(&two, "b", &Arc::default()).unwrap();
+                two.with("b", |v| v.list("/")).unwrap();
+            });
+            assert!(!waiting.is_finished(), "{what} did not wait");
+            drop(hold);
+            waiting.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_drive_is_closed_and_told_once() {
+        let (s, drive) = (Arc::new(Sessions::default()), Arc::new(Drive::default()));
+        let (left, told) = open(&s, "a", &drive).unwrap();
+        left.unwrap()(unsaved());
+        assert_eq!(told.try_iter().collect::<Vec<_>>(), [lost("a", "Viagem")]);
+        assert!(drive.gone.load(SeqCst) && !s.has_open_drives());
+        s.close("a").unwrap();
+        // and it can be opened again
+        open(&s, "a", &Arc::default()).unwrap();
+        s.with("a", |v| v.list("/")).unwrap();
+    }
+
+    #[test]
+    fn a_drive_may_fail_before_it_is_even_open() {
+        let (s, drive) = (Arc::new(Sessions::default()), Arc::new(Drive::default()));
+        let (tell, told) = channel();
+        let volume = Box::new(Fake(drive.clone()));
+        let (heard, on_time) = channel();
+        s.open_with(
+            "a",
+            |left| {
+                std::thread::spawn(move || left(unsaved()));
+                heard.send(told.recv_timeout(Duration::from_secs(3))).unwrap();
+                Ok(volume)
+            },
+            move |lost| tell.send(lost).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(on_time.recv().unwrap(), Ok(lost("a", "")));
+        let start = Instant::now();
+        while !drive.gone.load(SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(3), "still held");
+            std::thread::yield_now();
+        }
+        assert!(!s.has_open_drives());
+    }
+
+    /// Whoever ejects, quits or opens it again gets the answer right there.
+    #[test]
+    fn what_an_action_reports_is_not_told_again() {
+        type Action = fn(&Arc<Sessions>) -> Result<()>;
+        let actions: [Action; 3] =
+            [|s| s.close("a"), |s| s.release_all(), |s| open(s, "a", &Arc::default()).map(drop)];
+        for act in actions {
+            let (s, drive) = (Arc::new(Sessions::default()), Arc::new(Drive::default()));
+            let (left, told) = open(&s, "a", &drive).unwrap();
+            *lock(&drive.failure) = Some("unsaved");
+            assert_eq!(act(&s).unwrap_err().code, "unsaved");
+            assert!(!s.has_open_drives());
+            // The next opening has nothing to do with it.
+            open(&s, "a", &Arc::default()).unwrap();
+            left.unwrap()(unsaved());
+            assert!(told.try_recv().is_err());
+            s.with("a", |v| v.list("/")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_drive_that_left_with_everything_saved_is_no_news() {
+        for how in [Ok(()), Err(Error::new("disconnected", ""))] {
+            let (s, drive) = (Arc::new(Sessions::default()), Drive::failing("disconnected"));
+            let (left, told) = open(&s, "a", &drive).unwrap();
+            left.unwrap()(how);
+            assert!(told.try_recv().is_err());
+            // Found out on the next look, and a fresh start after that.
+            assert_eq!(s.with("a", |v| v.list("/")).unwrap_err().code, "disconnected");
+            open(&s, "a", &Arc::default()).unwrap();
+            s.with("a", |v| v.list("/")).unwrap();
         }
     }
 }

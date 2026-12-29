@@ -33,21 +33,19 @@ describe("drive lifecycle", () => {
   });
 
   it("says that files may be incomplete when the drive failed under Finder", async () => {
-    gateway.failed = ["d1"];
-    await state().refreshDrives();
+    gateway.open.delete("d1");
+    state().driveLost({ drive: "d1", name: "Viagem" });
     expect(state().driveId).toBeNull();
     expect(state().notice).toMatchObject({ tone: "error" });
     expect(state().notice?.text).toContain("incompletos");
-    // told once
-    state().dismissNotice();
-    await state().refreshDrives();
-    expect(state().notice).toBeNull();
+    // and it can be opened again
+    await state().openDrive("d1");
+    expect(state().entries).toHaveLength(2);
   });
 
   it("says so too when the failed drive is no longer there", async () => {
     gateway.drives = [];
     gateway.failed = ["d1"];
-    gateway.failedDrives = async () => [];
     await state().refreshDrives();
     expect(state().driveId).toBeNull();
     expect(state().notice?.text).toContain("incompletos");

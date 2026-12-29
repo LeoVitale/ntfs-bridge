@@ -6,6 +6,12 @@ export type OnProgress = (p: Progress) => void;
 /** Why the app does not quit: a copy, another program, or a failed save. */
 export type CloseBlocked = "copying" | "in_use" | "unsaved";
 
+/** A drive that failed, maybe while only Finder was using it. It is closed. */
+export interface LostDrive {
+  drive: string;
+  name: string;
+}
+
 /** Everything the interface needs from the outside world. */
 export interface Gateway {
   listDrives(): Promise<Drive[]>;
@@ -21,8 +27,6 @@ export interface Gateway {
   ejectDrive(drive: string): Promise<boolean>;
   /** Opens the drive in Finder or Explorer. */
   revealDrive(drive: string): Promise<void>;
-  /** Open drives whose last files may be incomplete. Each is told once. */
-  failedDrives(): Promise<string[]>;
   /** Fails only if the last files on it may be incomplete. */
   forgetDrive(drive: string): Promise<void>;
   pick(what: PickKind): Promise<string[]>;

@@ -76,7 +76,7 @@ fn finder(mut v: Box<dyn Volume>, id: &str, tag: &str) {
     assert!(!Path::new(&place).exists());
 
     println!("--- Everything is there after opening again; then eject in Finder");
-    let mut v = open_drive(id, OpenMode::Auto).unwrap();
+    let mut v = open_drive(id, OpenMode::Auto, |_| {}).unwrap();
     assert!(!v.info().unwrap().read_only);
     verify(&mut *v, tag);
     let name = Path::new(&place).file_name().unwrap().to_str().unwrap();
@@ -167,7 +167,7 @@ fn main() {
     };
     assert!(drives.iter().any(|d| d.id == id), "{id} not listed");
 
-    let mut v = open_drive(id, OpenMode::Auto).unwrap();
+    let mut v = open_drive(id, OpenMode::Auto, |_| {}).unwrap();
     println!("{:?}", v.info().unwrap());
     match cmd {
         "finder" => return finder(v, id, tag),
@@ -186,7 +186,7 @@ fn main() {
         v.move_entry(&format!("/{tag}/provisória"), &format!("/{tag}/vazia")).unwrap();
         delete(&mut *v, &[format!("/{tag}/vazia")], &Go).unwrap();
         v.close().unwrap();
-        v = open_drive(id, OpenMode::Auto).unwrap();
+        v = open_drive(id, OpenMode::Auto, |_| {}).unwrap();
     }
     assert!(!v.info().unwrap().read_only);
     verify(&mut *v, tag);

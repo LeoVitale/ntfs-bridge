@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { explain } from "../domain/errors";
-import type { CloseBlocked } from "../services/gateway";
+import type { CloseBlocked, LostDrive } from "../services/gateway";
 import type { Store } from "../state/store";
 import { ConflictDialog } from "./ConflictDialog";
 import { StoreContext, useApp } from "./context";
@@ -13,6 +13,7 @@ export type Listen = (on: {
   dragging: (over: boolean) => void;
   dropped: (paths: string[]) => void;
   closeBlocked: (why: CloseBlocked) => void;
+  driveLost: (lost: LostDrive) => void;
 }) => () => void;
 
 const POLL_MS = 3000;
@@ -63,6 +64,7 @@ export function App({ store, listen }: { store: Store; listen: Listen }) {
               unsaved: explain({ code: "unsaved", detail: "" }),
             }[why],
           ),
+        driveLost: (lost) => store.getState().driveLost(lost),
       }),
     [store, listen],
   );

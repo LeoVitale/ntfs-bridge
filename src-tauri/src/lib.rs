@@ -1,7 +1,7 @@
 mod commands;
 mod session;
 
-use session::Sessions;
+use session::{Lost, Sessions};
 use std::sync::Arc;
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
@@ -10,6 +10,13 @@ fn show_window(app: &tauri::AppHandle) {
         let _ = w.show();
         let _ = w.set_focus();
     }
+}
+
+/// Maybe only Finder was using the drive, with our window put away. It hears
+/// of the failure first, or it would ask for the drive again on coming up.
+fn drive_lost(app: &tauri::AppHandle, lost: Lost) {
+    let _ = app.emit("drive-lost", lost);
+    show_window(app);
 }
 
 /// Finder's copies run through this app, usually behind other windows, where
@@ -43,7 +50,6 @@ pub fn run() {
             commands::cancel_transfer,
             commands::eject_drive,
             commands::reveal_drive,
-            commands::failed_drives,
             commands::forget_drive,
             commands::pick,
         ])

@@ -8,15 +8,23 @@ use std::ffi::CStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    InFinder,
+    /// Someone is taking it out, or closing it after an eject in Finder.
+    Leaving,
+    Out,
+}
 
 struct Mount {
     path: PathBuf,
     server: Server,
-    /// False once unmounted. Held during an unmount, so that the watcher does
-    /// not take ours for someone clicking eject in Finder.
-    attached: Mutex<bool>,
+    /// Locked only to look or to change it, never while waiting for the drive.
+    place: Mutex<Place>,
+    moved: Condvar,
 }
 
 /// The app reads and writes through the mounted folder like everyone else, so
@@ -27,13 +35,17 @@ pub struct MountedVolume {
 }
 
 /// Falls back to the volume itself, usable only inside the app, if macOS
-/// refuses the mount. `ejected` runs after an eject from Finder, once the
-/// volume is closed. The disk also leaves Finder when the drive is unplugged,
+/// refuses the mount. The disk also leaves Finder when the drive is unplugged,
 /// which `connected` tells even if nobody is using it.
+///
+/// `left` runs once if the volume goes away without `detach` or `close`, on a
+/// thread of its own and after everything is closed, so it may drop the volume.
+/// It gets Ok after an eject in Finder, `disconnected` for a drive pulled out
+/// with nothing pending, and `unsaved` if changes may be missing.
 pub fn show_in_finder(
     mut vol: RawVolume,
     connected: impl Fn() -> bool + Send + 'static,
-    ejected: impl FnOnce() + Send + 'static,
+    left: impl FnOnce(Result<()>) + Send + 'static,
 ) -> Result<Box<dyn Volume>> {
     let info = vol.info()?;
     let path = match mount_point(&info.label) {
@@ -52,11 +64,16 @@ pub fn show_in_finder(
         return Ok(Box::new(server.into_volume()?));
     }
     log(format_args!("in Finder: {} of {} bytes free", info.free, info.total));
-    let mount = Arc::new(Mount { path: path.clone(), server, attached: Mutex::new(true) });
+    let mount = Arc::new(Mount {
+        path: path.clone(),
+        server,
+        place: Mutex::new(Place::InFinder),
+        moved: Condvar::new(),
+    });
     let watched = mount.clone();
     std::thread::Builder::new()
         .name("mount-watch".into())
-        .spawn(move || watched.watch(connected, ejected))?;
+        .spawn(move || watched.watch(connected, left))?;
     let owner = mount.clone();
     let files = NativeVolume::new(path, move || {
         let location = Some(owner.path.to_string_lossy().into_owned());
@@ -66,35 +83,48 @@ pub fn show_in_finder(
 }
 
 impl Mount {
-    fn attached(&self) -> MutexGuard<'_, bool> {
-        self.attached.lock().unwrap_or_else(|p| p.into_inner())
+    fn place(&self) -> MutexGuard<'_, Place> {
+        self.place.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn watch(&self, connected: impl Fn() -> bool, ejected: impl FnOnce()) {
+    /// Waits for an eject under way: only its end tells what was saved.
+    fn settled(&self) -> MutexGuard<'_, Place> {
+        self.moved
+            .wait_while(self.place(), |p| *p == Place::Leaving)
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn move_to(&self, place: Place) {
+        *self.place() = place;
+        self.moved.notify_all();
+    }
+
+    fn watch(&self, connected: impl Fn() -> bool, left: impl FnOnce(Result<()>)) {
         for tick in 1u64.. {
             std::thread::sleep(Duration::from_millis(500));
-            if !self.server.is_connected() || (tick % 10 == 0 && !connected()) {
+            let gone = !self.server.is_connected() || (tick % 10 == 0 && !connected());
+            {
+                let mut place = self.place();
+                match *place {
+                    // By the app, which tells the person itself.
+                    Place::Out => return,
+                    Place::InFinder if gone || !is_mounted(&self.path) => *place = Place::Leaving,
+                    _ => continue,
+                }
+            }
+            let how = if gone {
                 log(format_args!("the drive is gone"));
                 // The cable was pulled: nothing left to wait for.
-                let _ = self.detach(true);
-                return;
-            }
-            let mut attached = self.attached();
-            if !*attached {
-                return;
-            }
-            if !is_mounted(&self.path) {
+                let _ = unmount(&self.path, true);
+                self.finish().and(Err(Error::new("disconnected", "the drive is gone")))
+            } else {
                 log(format_args!("taken out of Finder"));
-                *attached = false;
-                let stopped = self.server.stop();
-                let _ = std::fs::remove_dir(&self.path);
-                match stopped {
-                    Ok(()) => ejected(),
-                    // Finder has already said it is ejected. The app tells.
-                    Err(e) => log(format_args!("not everything was saved: {e}")),
-                }
-                return;
+                self.finish()
+            };
+            if let Err(e) = &how {
+                log(format_args!("it left with an error: {e}"));
             }
+            return left(how);
         }
     }
 
@@ -102,18 +132,29 @@ impl Mount {
     /// forced. Any other failure means that it is out of Finder, but that not
     /// everything was saved.
     fn detach(&self, force: bool) -> Result<()> {
-        let mut attached = self.attached();
-        if !*attached {
-            return self.unsaved().map_or(Ok(()), Err);
+        {
+            let mut place = self.settled();
+            if *place == Place::Out {
+                return self.unsaved().map_or(Ok(()), Err);
+            }
+            // So that the watcher does not take it for an eject in Finder.
+            *place = Place::Leaving;
         }
         if let Err(e) = unmount(&self.path, force) {
             if is_mounted(&self.path) && !force {
+                self.move_to(Place::InFinder);
                 return Err(e);
             }
         }
-        *attached = false;
+        self.finish()
+    }
+
+    /// The end of leaving, once it is unmounted.
+    fn finish(&self) -> Result<()> {
         let _ = std::fs::remove_dir(&self.path);
-        self.server.stop()
+        let saved = self.server.stop();
+        self.move_to(Place::Out);
+        saved
     }
 
     /// A drive that was merely pulled out has nothing left to report.
@@ -126,7 +167,7 @@ impl MountedVolume {
     fn on_files<T>(&mut self, f: impl FnOnce(&mut NativeVolume) -> Result<T>) -> Result<T> {
         // Without this, writes after an eject would land in the empty folder
         // left behind on the Mac's own disk.
-        let mounted = *self.mount.attached() && is_mounted(&self.mount.path);
+        let mounted = *self.mount.settled() == Place::InFinder && is_mounted(&self.mount.path);
         let result = match mounted {
             true => f(&mut self.files),
             false => Err(Error::new("disconnected", "no longer mounted")),

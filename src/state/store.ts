@@ -3,7 +3,7 @@ import { joinPath, parentPath, type Sort, type SortKey } from "../domain/entries
 import { explain, toAppError } from "../domain/errors";
 import { plural } from "../domain/format";
 import type { AppError, Drive, Entry, OnConflict, Progress, VolumeInfo } from "../domain/types";
-import type { Gateway, OnProgress } from "../services/gateway";
+import type { Gateway, LostDrive, OnProgress } from "../services/gateway";
 
 export type TransferKind = "toDrive" | "toComputer" | "delete";
 
@@ -61,6 +61,7 @@ export interface State {
   answerConflict(choice: OnConflict | null): Promise<void>;
   eject(id: string): Promise<void>;
   reveal(): Promise<void>;
+  driveLost(lost: LostDrive): void;
   notify(tone: Notice["tone"], text: string): void;
   dismissNotice(): void;
 }
@@ -84,6 +85,13 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
   let visit = 0;
 
   return createStore<State>()((set, get) => {
+    /** Closes the view, if it shows this drive. */
+    const leave = (id: string) => {
+      if (get().driveId !== id) return;
+      visit++;
+      set(closed);
+    };
+
     const fail = (e: unknown) => {
       const error = toAppError(e);
       if (error.code === "cancelled") return;
@@ -149,10 +157,6 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
             const problem = await lose();
             get().notify("error", explain(problem ?? { code: "disconnected", detail: "" }));
           }
-          // Finder may have run into it without anybody noticing here.
-          const failed = await gateway.failedDrives();
-          if (failed.includes(get().driveId ?? "")) void lose();
-          if (failed.length) get().notify("error", explain({ code: "unsaved", detail: "" }));
         } catch (e) {
           if (get().drives === null) {
             set({ drives: [] });
@@ -310,10 +314,7 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
         if (get().transfer) return get().notify("error", explain({ code: "transfer_running", detail: "" }));
         try {
           const done = await gateway.ejectDrive(id);
-          if (get().driveId === id) {
-            visit++;
-            set(closed);
-          }
+          leave(id);
           get().notify(
             "ok",
             done
@@ -322,10 +323,7 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
           );
         } catch (e) {
           // Still in use: nothing happened, so the drive stays open.
-          if (get().driveId === id && toAppError(e).code !== "busy") {
-            visit++;
-            set(closed);
-          }
+          if (toAppError(e).code !== "busy") leave(id);
           fail(e);
         }
         await get().refreshDrives();
@@ -334,6 +332,11 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
       async reveal() {
         const { driveId } = get();
         if (driveId) await gateway.revealDrive(driveId).catch(fail);
+      },
+
+      driveLost({ drive }) {
+        leave(drive);
+        get().notify("error", explain({ code: "unsaved", detail: "" }));
       },
 
       notify: (tone, text) => set({ notice: { id: ++noticeId, tone, text } }),

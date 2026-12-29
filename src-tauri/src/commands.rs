@@ -49,10 +49,15 @@ pub async fn list_drives() -> Result<Vec<Drive>> {
 }
 
 #[tauri::command]
-pub async fn open_drive(sessions: Shared<'_>, drive: String, force_write: bool) -> Result<()> {
+pub async fn open_drive(
+    app: tauri::AppHandle,
+    sessions: Shared<'_>,
+    drive: String,
+    force_write: bool,
+) -> Result<()> {
     let s = sessions.inner().clone();
     let mode = if force_write { OpenMode::ForceWrite } else { OpenMode::Auto };
-    blocking(move || s.open(&drive, mode)).await
+    blocking(move || s.open(&drive, mode, move |lost| crate::drive_lost(&app, lost))).await
 }
 
 #[tauri::command]
@@ -155,13 +160,6 @@ pub async fn reveal_drive(sessions: Shared<'_>, drive: String) -> Result<()> {
         Ok(())
     })
     .await
-}
-
-/// Open drives whose last files may be incomplete. Each is told once.
-#[tauri::command]
-pub async fn failed_drives(sessions: Shared<'_>) -> Result<Vec<String>> {
-    let s = sessions.inner().clone();
-    blocking(move || Ok(s.take_failed())).await
 }
 
 /// The drive was pulled out: let go of it. Fails only if files may be

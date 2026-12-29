@@ -102,7 +102,12 @@ fn valid_id(id: &str) -> bool {
     b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
-pub fn open_drive(id: &str, _mode: OpenMode) -> Result<Box<dyn Volume>> {
+/// Windows itself holds the drive and tells the person about it.
+pub fn open_drive(
+    id: &str,
+    _mode: OpenMode,
+    _left: impl FnOnce(Result<()>) + Send + 'static,
+) -> Result<Box<dyn Volume>> {
     if !valid_id(id) {
         return Err(Error::new("not_found", id));
     }

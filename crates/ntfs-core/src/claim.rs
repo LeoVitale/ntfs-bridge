@@ -112,7 +112,7 @@ mod tests {
     fn a_claimed_drive_is_neither_opened_nor_ejected() {
         let id = Id::new(4);
         let _held = claim(&id.0).unwrap();
-        let open = crate::open_drive(&id.0, crate::OpenMode::Auto);
+        let open = crate::open_drive(&id.0, crate::OpenMode::Auto, |_| {});
         assert_eq!(open.err().unwrap().code, "open_elsewhere");
         assert_eq!(crate::eject(&id.0).unwrap_err().code, "open_elsewhere");
     }

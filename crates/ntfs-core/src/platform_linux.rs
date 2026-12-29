@@ -26,7 +26,12 @@ pub fn list_drives() -> Result<Vec<Drive>> {
         .collect())
 }
 
-pub fn open_drive(id: &str, mode: OpenMode) -> Result<Box<dyn Volume>> {
+/// Only the app uses it here, so it never leaves by itself.
+pub fn open_drive(
+    id: &str,
+    mode: OpenMode,
+    _left: impl FnOnce(Result<()>) + Send + 'static,
+) -> Result<Box<dyn Volume>> {
     let f = OpenOptions::new().read(true).write(true).open(id)?;
     Ok(Box::new(RawVolume::open(f.into(), mode)?))
 }
