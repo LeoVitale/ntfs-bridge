@@ -94,5 +94,10 @@ describe("wording", () => {
     expect(explain({ code: "unsaved", detail: "" })).toContain("incompletos");
     expect(explain({ code: "disconnected", detail: "" })).not.toContain("incompletos");
     expect(explain(toAppError(new Error("boom")))).toContain("boom");
+    // With two connected, pulling out the wrong one would do more harm.
+    const about = (name?: string) => explain({ code: "unsaved", detail: "" }, name);
+    expect(about("Viagem")).toMatch(/^O drive “Viagem” parou/);
+    expect(about("")).toMatch(/^O drive sem nome parou/);
+    expect(about()).toMatch(/^O drive parou/);
   });
 });

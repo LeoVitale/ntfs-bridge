@@ -25,6 +25,11 @@ export interface Notice {
   text: string;
 }
 
+/** Files on this drive may be incomplete. */
+export interface Warning extends Notice {
+  drive: string;
+}
+
 export interface State {
   drives: Drive[] | null;
   driveId: string | null;
@@ -39,7 +44,10 @@ export interface State {
   showHidden: boolean;
   transfer: Transfer | null;
   conflict: Conflict | null;
+  /** The latest one takes the place of the one before. */
   notice: Notice | null;
+  /** Each stays until the person closes it. */
+  warnings: Warning[];
 
   refreshDrives(): Promise<void>;
   openDrive(id: string, forceWrite?: boolean): Promise<void>;
@@ -63,7 +71,8 @@ export interface State {
   reveal(): Promise<void>;
   driveLost(lost: LostDrive): void;
   notify(tone: Notice["tone"], text: string): void;
-  dismissNotice(): void;
+  /** Closes a notice or a warning. */
+  dismiss(id: number): void;
 }
 
 export type Store = StoreApi<State>;
@@ -88,6 +97,8 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
   // A failed save may reach us through a command, the event, or both. These
   // drives were already reported since they were last opened.
   const told = new Set<string>();
+  // As last listed: one that was pulled out is not in the list any more.
+  const names = new Map<string, string>();
 
   return createStore<State>()((set, get) => {
     /** Closes the view, if it shows this drive. */
@@ -97,12 +108,14 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
       set(closed);
     };
 
-    /** Files on this drive may be incomplete. */
-    const warn = (id: string) => {
-      leave(id);
-      if (told.has(id)) return;
-      told.add(id);
-      get().notify("error", explain({ code: "unsaved", detail: "" }));
+    const warn = (drive: string) => {
+      leave(drive);
+      if (told.has(drive)) return;
+      told.add(drive);
+      const text = explain({ code: "unsaved", detail: "" }, names.get(drive));
+      const warning: Warning = { id: ++noticeId, tone: "error", text, drive };
+      const others = get().warnings.filter((w) => w.drive !== drive || w.text !== text);
+      set({ warnings: [...others, warning] });
     };
 
     /** `id` is the drive it happened on, which may not be the one on screen. */
@@ -116,7 +129,7 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
         await gateway.forgetDrive(id).catch((e) => toAppError(e).code === "unsaved" && warn(id));
         if (told.has(id)) return;
       }
-      get().notify("error", explain(error));
+      get().notify("error", explain(error, id && names.get(id)));
     };
 
     /** The person moved on, and nothing is missing on the drive they left. */
@@ -170,10 +183,12 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
       transfer: null,
       conflict: null,
       notice: null,
+      warnings: [],
 
       async refreshDrives() {
         try {
           const drives = await gateway.listDrives();
+          drives.forEach((d) => names.set(d.id, d.name));
           set({ drives });
           const { driveId, transfer, opening } = get();
           if (driveId && !transfer && !opening && !drives.some((d) => d.id === driveId)) {
@@ -359,10 +374,17 @@ export function createAppStore(gateway: Gateway, now: () => number = Date.now): 
         if (driveId) await gateway.revealDrive(driveId).catch((e) => fail(e, driveId));
       },
 
-      driveLost: ({ drive }) => warn(drive),
+      driveLost({ drive, name }) {
+        if (name) names.set(drive, name);
+        warn(drive);
+      },
 
       notify: (tone, text) => set({ notice: { id: ++noticeId, tone, text } }),
-      dismissNotice: () => set({ notice: null }),
+      dismiss: (id) =>
+        set(({ notice, warnings }) => ({
+          notice: notice?.id === id ? null : notice,
+          warnings: warnings.filter((w) => w.id !== id),
+        })),
     };
   });
 }

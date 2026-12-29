@@ -5,6 +5,7 @@ import { createAppStore, type Store } from "./store";
 let gateway: FakeGateway;
 let store: Store;
 const state = () => store.getState();
+const warnings = () => state().warnings.map((w) => w.text);
 
 beforeEach(async () => {
   gateway = new FakeGateway().add("/Docs", "dir").add("/Docs/a.txt").add("/b.txt");
@@ -36,8 +37,7 @@ describe("drive lifecycle", () => {
     gateway.open.delete("d1");
     state().driveLost({ drive: "d1", name: "Viagem" });
     expect(state().driveId).toBeNull();
-    expect(state().notice).toMatchObject({ tone: "error" });
-    expect(state().notice?.text).toContain("incompletos");
+    expect(warnings()).toEqual([expect.stringMatching(/“Viagem”.*incompletos/)]);
     // and it can be opened again
     await state().openDrive("d1");
     expect(state().entries).toHaveLength(2);
@@ -48,14 +48,15 @@ describe("drive lifecycle", () => {
     gateway.failed = ["d1"];
     await state().refreshDrives();
     expect(state().driveId).toBeNull();
-    expect(state().notice?.text).toContain("incompletos");
+    expect(warnings()).toEqual([expect.stringMatching(/“Viagem”.*incompletos/)]);
+    expect(state().notice).toBeNull();
   });
 
   it("does not report a drive as ejected if not everything was saved", async () => {
     gateway.failNext = failure("unsaved");
     await state().eject("d1");
     expect(state().driveId).toBeNull();
-    expect(state().notice?.text).toContain("incompletos");
+    expect(warnings()).toEqual([expect.stringMatching(/“Viagem”.*incompletos/)]);
   });
 
   it("notices a disconnect in the middle of a copy", async () => {
@@ -101,6 +102,7 @@ describe("drive lifecycle", () => {
 describe("two drives", () => {
   beforeEach(async () => {
     gateway.drives = [...gateway.drives, { id: "d2", name: "Backup", total: 1, free: 1, external: true }];
+    await state().refreshDrives();
     await gateway.openDrive("d2", false);
     gateway.calls = [];
   });
@@ -111,7 +113,7 @@ describe("two drives", () => {
     expect(state().driveId).toBe("d1");
     expect(gateway.calls).not.toContain("forget d1");
     expect([...gateway.open]).toEqual(["d1"]);
-    expect(state().notice?.tone).toBe("error");
+    expect(state().notice?.text ?? warnings()[0]).toContain("“Backup”");
     await state().openFolder("/Docs");
     expect(state().path).toBe("/Docs");
   });
@@ -119,7 +121,26 @@ describe("two drives", () => {
   it("leaves the one on screen alone when the other fails under Finder", () => {
     state().driveLost({ drive: "d2", name: "Backup" });
     expect(state().driveId).toBe("d1");
-    expect(state().notice?.text).toContain("incompletos");
+    expect(warnings()).toEqual([expect.stringMatching(/“Backup”.*incompletos/)]);
+  });
+
+  it("keeps one warning for each that failed, whatever happens next", async () => {
+    state().driveLost({ drive: "d2", name: "Backup" });
+    await state().copyToDrive(["/pc/x"]);
+    expect(state().notice?.tone).toBe("ok");
+    await state().eject("d1");
+    await state().openDrive("d1");
+    state().driveLost({ drive: "d1", name: "Viagem" });
+    expect(warnings()).toEqual([expect.stringContaining("“Backup”"), expect.stringContaining("“Viagem”")]);
+    state().dismiss(state().warnings[0]!.id);
+    expect(warnings()).toEqual([expect.stringContaining("“Viagem”")]);
+  });
+
+  it("does not repeat itself while the first warning is still there", async () => {
+    state().driveLost({ drive: "d2", name: "Backup" });
+    await state().openDrive("d2");
+    state().driveLost({ drive: "d2", name: "Backup" });
+    expect(warnings()).toHaveLength(1);
   });
 
   it("still tells of lost files when the answer comes after moving on", async () => {
@@ -129,7 +150,7 @@ describe("two drives", () => {
     await late;
     expect(state().driveId).toBe("d2");
     expect(state().entries).toHaveLength(2);
-    expect(state().notice?.text).toContain("incompletos");
+    expect(warnings()).toEqual([expect.stringContaining("“Viagem”")]);
   });
 });
 
@@ -141,15 +162,15 @@ describe("a failure heard of twice", () => {
   };
 
   const read = () => {
-    expect(state().notice?.text).toContain("incompletos");
-    state().dismissNotice();
+    expect(warnings()).toHaveLength(1);
+    state().dismiss(state().warnings[0]!.id);
   };
 
   it("is told once when the copy says it first", async () => {
     await copy();
     read();
     event();
-    expect(state().notice).toBeNull();
+    expect(warnings()).toEqual([]);
   });
 
   it("is told once when the event comes during the copy", async () => {
@@ -160,6 +181,7 @@ describe("a failure heard of twice", () => {
     };
     await state().copyToDrive(["/pc/x"]);
     expect(state().driveId).toBeNull();
+    expect(warnings()).toEqual([]);
     expect(state().notice).toBeNull();
   });
 
@@ -170,7 +192,8 @@ describe("a failure heard of twice", () => {
     gateway.forgetDrive = async (id) => (event(), forget(id));
     await state().reload();
     expect(state().driveId).toBeNull();
-    expect(state().notice?.text).toContain("incompletos");
+    expect(warnings()).toHaveLength(1);
+    expect(state().notice).toBeNull();
   });
 
   it("is told again if it happens again", async () => {
@@ -247,7 +270,7 @@ describe("changing items", () => {
     gateway.failNext = failure("unsaved");
     expect(await state().createFolder("Nova")).toBeNull();
     expect(state().driveId).toBeNull();
-    expect(state().notice?.text).toContain("incompletos");
+    expect(warnings()).toHaveLength(1);
   });
 
   it("returns the reason when the drive refuses", async () => {

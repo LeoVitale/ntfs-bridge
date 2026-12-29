@@ -5,7 +5,7 @@ import type { Store } from "../state/store";
 import { ConflictDialog } from "./ConflictDialog";
 import { StoreContext, useApp } from "./context";
 import { DriveView } from "./DriveView";
-import { Notice } from "./Notice";
+import { Notices } from "./Notice";
 import { Sidebar } from "./Sidebar";
 import { Welcome } from "./Welcome";
 
@@ -75,7 +75,7 @@ export function App({ store, listen }: { store: Store; listen: Listen }) {
         <Sidebar />
         <Main dragging={dragging} />
         <ConflictDialog />
-        <Notice />
+        <Notices />
       </div>
     </StoreContext>
   );
