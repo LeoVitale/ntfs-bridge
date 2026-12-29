@@ -175,6 +175,31 @@ impl Rig {
     }
 }
 
+/// Leaves nothing but small gaps between files free, 2.5 MB in all.
+pub fn scatter(v: &mut RawVolume) {
+    let root = v.root();
+    let dir = v.create(root, "small", Kind::Dir).unwrap();
+    let f = v.create(dir, "rest", Kind::File).unwrap();
+    for i in 0.. {
+        if v.info().unwrap().free < 11 << 20 {
+            break;
+        }
+        v.write_at(f, i << 20, &[1; 1 << 20]).unwrap();
+    }
+    let mut n = 0;
+    while v.info().unwrap().free > 200 << 10 {
+        let f = v.create(dir, &n.to_string(), Kind::File).unwrap();
+        v.write_at(f, 0, &[2; 8192]).unwrap();
+        n += 1;
+    }
+    v.commit().unwrap();
+    v.begin().unwrap();
+    for i in (0..n).step_by(4) {
+        v.unlink(dir, &i.to_string()).unwrap();
+    }
+    v.commit().unwrap();
+}
+
 /// Never cancels, unless told to after some bytes.
 #[derive(Default)]
 pub struct Ctl {

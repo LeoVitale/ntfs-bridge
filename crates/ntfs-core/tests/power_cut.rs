@@ -101,6 +101,8 @@ struct Diary {
     v: RawVolume,
     tape: Tape,
     folders: Vec<Ref>,
+    /// Was there before, and stays: these and others.
+    at_first: BTreeSet<Ref>,
     docs: BTreeMap<(Ref, String), Doc>,
     saves: Vec<Save>,
     /// With the length of the tape when each began.
@@ -121,9 +123,11 @@ impl Diary {
         let mut v = v.unwrap();
         let root = v.root();
         let folders = vec![root, v.child(root, "a").unwrap(), v.child(root, "b").unwrap()];
+        let at_first = v.children(root).unwrap().into_iter().map(|c| c.1).collect();
         let clean = Save { at: 0, phase: Phase::Clean, docs: BTreeMap::new(), changes: 0 };
         let (docs, changes) = (BTreeMap::new(), Vec::new());
-        (Self { v, tape, folders, docs, saves: vec![clean], changes, serial: 0 }, before)
+        let saves = vec![clean];
+        (Self { v, tape, folders, at_first, docs, saves, changes, serial: 0 }, before)
     }
 
     fn note(&mut self, what: What) {
@@ -360,7 +364,7 @@ fn check(d: &Diary, fx: &Fixture, cut: usize, kept: Kept, tally: &mut Tally) -> 
         assert_ne!(save.phase, Phase::Busy, "changes in progress and no mark");
         for dir in &d.folders {
             let there: BTreeSet<_> =
-                v.children(*dir).unwrap().into_iter().filter(|c| !d.folders.contains(&c.1)).collect();
+                v.children(*dir).unwrap().into_iter().filter(|c| !d.at_first.contains(&c.1)).collect();
             let docs = save.docs.iter().filter(|(k, _)| k.0 == *dir);
             assert_eq!(there, docs.map(|(k, d)| (k.1.clone(), d.node)).collect());
         }
@@ -609,6 +613,48 @@ fn renaming_to_a_long_name() {
     let all = d.tape.lock().unwrap().len();
     let tally = cut_everywhere(d, &fx, before, 11, 4 * all);
     assert!(tally.spoiled < tally.files / 50, "{tally:?}");
+}
+
+/// Nearly full, with the only large place taken up by files that replace each
+/// other. Each new one runs out of room at first, and what it had written by
+/// then is on the drive along with the deletion.
+#[test]
+fn while_running_out_of_room() {
+    const BIG: usize = 1_200_000;
+    let fx = Fixture::new();
+    let (v, _) = open(&fx, OpenMode::Auto);
+    let mut v = v.unwrap();
+    let root = v.root();
+    v.begin().unwrap();
+    let f = v.create(root, "place", Kind::File).unwrap();
+    v.write_at(f, 0, &pattern(BIG, 1)).unwrap();
+    scatter(&mut v);
+    v.begin().unwrap();
+    v.unlink(root, "place").unwrap();
+    v.commit().unwrap();
+    drop(v);
+
+    let (mut d, before) = Diary::new(&fx);
+    let dir = d.folders[1];
+    for round in 0..8 {
+        d.begin();
+        if let Some((key, doc)) = d.docs.iter().next_back().map(|(k, d)| (k.clone(), d.clone())) {
+            d.note(What::Deleted(doc.node));
+            d.note(What::Folder(key.0));
+            d.v.unlink(key.0, &key.1).unwrap();
+            d.docs.remove(&key);
+        }
+        let from = d.tape.lock().unwrap().len();
+        d.create(dir, BIG, 1 + round % 3, 5);
+        let tape = d.tape.lock().unwrap();
+        let saved = tape[from..].iter().any(|e| matches!(e, Event::Flush));
+        assert_eq!(saved, round > 0, "round {round}");
+        drop(tape);
+        d.commit();
+    }
+    let all = d.tape.lock().unwrap().len();
+    let tally = cut_everywhere(d, &fx, before, 13, 4 * all);
+    assert!(tally.clean > 10, "{tally:?}");
 }
 
 /// The order of the writes says nothing to a drive with a cache. When a copy

@@ -241,3 +241,37 @@ fn room_given_up_can_be_used_at_once() {
     fx.verify();
     assert!(content(&mut *fx.open(), "/a.bin") == last);
 }
+
+/// The library gives up on finding room among many small gaps. Then the place
+/// of a file just deleted is needed, however much else is free.
+#[test]
+fn room_given_up_can_be_used_between_small_gaps() {
+    for (mb, by_path) in [(20, false), (2, false), (2, true)] {
+        let what = format!("{mb} MB deleted, by path: {by_path}");
+        let fx = Fixture::new();
+        let (mut v, _) = fx.open_watched(None);
+        let root = v.root();
+        v.begin().unwrap();
+        let big = v.create(root, "big", Kind::File).unwrap();
+        for i in 0..mb {
+            v.write_at(big, i << 20, &pattern(1 << 20, i as u32)).unwrap();
+        }
+        scatter(&mut v);
+        // Enough, as far as the numbers go.
+        assert!(v.info().unwrap().free > 2 << 20);
+
+        let data = pattern(400_000, 1);
+        v.begin().unwrap();
+        v.unlink(root, "big").unwrap();
+        if by_path {
+            v.write_new("/new", 400_000, 0, &mut &data[..]).expect(&what);
+        } else {
+            let f = v.create(root, "new", Kind::File).unwrap();
+            v.write_at(f, 0, &data).expect(&what);
+        }
+        v.commit().unwrap();
+        Box::new(v).close().unwrap();
+        fx.verify();
+        assert!(content(&mut *fx.open(), "/new") == data, "{what}");
+    }
+}

@@ -70,6 +70,7 @@ struct bdev {
 	struct run *gone;
 	int ngone;
 	s64 gone_clusters;
+	s64 gone_before; /* the change being made */
 	int gone_full;
 	int releasing;
 
@@ -690,14 +691,30 @@ static int before_change(nb_vol *v, s64 need)
 {
 	struct bdev *b = BDEV(v->vol->dev);
 	s64 room = v->vol->free_clusters - b->gone_clusters;
+	int ret = 0;
 
 	b->ntaken = 0;
 	errno = 0;
 	if (blocks_age(b->blocks) >= MAX_HELD || b->gone_full ||
 	    b->ngone > MAX_GONE / 2 ||
 	    (b->ngone && room < (need + SPARE) >> v->vol->cluster_size_bits))
-		return save(v->vol);
-	return blocks_crowded(b->blocks) ? nb_write_back(v) : 0;
+		ret = save(v->vol);
+	else if (blocks_crowded(b->blocks))
+		ret = nb_write_back(v);
+	b->gone_before = b->gone_clusters;
+	return ret;
+}
+
+/*
+ * Whether to try a change once more. The library puts contents together from a
+ * few places at most, so it can run out of room while much was given up. When
+ * the change has failed all is undone and closed: the volume is in order, and
+ * a save turns that into room. Other changes take single clusters, for which
+ * SPARE is enough.
+ */
+static int found_room(nb_vol *v, int ret)
+{
+	return ret == -ENOSPC && BDEV(v->vol->dev)->gone_before && !nb_save(v);
 }
 
 /* ntfs_attr_pwrite, telling the contents from the rest. */
@@ -1123,8 +1140,8 @@ int nb_mkdir(nb_vol *v, const char *path)
 	return ret ? ret : close_created(ni, dir);
 }
 
-int nb_write_new(nb_vol *v, const char *path, int64_t size_hint,
-		 int64_t mtime_ms, nb_source_cb cb, void *ctx)
+static int write_new(nb_vol *v, const char *path, s64 size_hint, s64 mtime_ms,
+		     nb_source_cb cb, void *ctx, int *asked)
 {
 	ntfs_inode *ni, *dir;
 	ntfs_attr *na = NULL;
@@ -1161,6 +1178,7 @@ int nb_write_new(nb_vol *v, const char *path, int64_t size_hint,
 		ret = neg_errno();
 		goto close;
 	}
+	*asked = 1;
 	for (;;) {
 		s64 got = cb(ctx, buf, IO_CHUNK);
 		s64 done = 0;
@@ -1214,6 +1232,19 @@ close:
 		return 0;
 undo:
 	nb_remove(v, path);
+	return ret;
+}
+
+int nb_write_new(nb_vol *v, const char *path, int64_t size_hint,
+		 int64_t mtime_ms, nb_source_cb cb, void *ctx)
+{
+	int asked = 0;
+	int ret = write_new(v, path, size_hint, mtime_ms, cb, ctx, &asked);
+
+	/* The source gives everything only once. Before it is asked there is a
+	 * place for all of it. */
+	if (!asked && found_room(v, ret))
+		ret = write_new(v, path, size_hint, mtime_ms, cb, ctx, &asked);
 	return ret;
 }
 
@@ -1512,8 +1543,8 @@ int64_t nb_pread(nb_vol *v, uint64_t ref, void *buf, size_t len, int64_t off)
 	return ret ? ret : (int64_t)done;
 }
 
-int nb_pwrite(nb_vol *v, uint64_t ref, const void *buf, size_t len,
-	      int64_t off)
+static int write_at(nb_vol *v, uint64_t ref, const void *buf, size_t len,
+		    s64 off)
 {
 	ntfs_inode *ni;
 	ntfs_attr *na;
@@ -1537,6 +1568,14 @@ int nb_pwrite(nb_vol *v, uint64_t ref, const void *buf, size_t len,
 		done += n;
 	}
 	return close_changed(v, ni, na, ret);
+}
+
+int nb_pwrite(nb_vol *v, uint64_t ref, const void *buf, size_t len,
+	      int64_t off)
+{
+	int ret = write_at(v, ref, buf, len, off);
+
+	return found_room(v, ret) ? write_at(v, ref, buf, len, off) : ret;
 }
 
 int nb_truncate(nb_vol *v, uint64_t ref, int64_t size)
